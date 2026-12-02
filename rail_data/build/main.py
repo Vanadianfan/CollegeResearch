@@ -10,6 +10,13 @@ from collections import Counter
 from pathlib import Path
 
 from rail_data.paths import PROJECT_ROOT
+from shared.console import (
+    print_dim,
+    print_done,
+    print_section,
+    print_task_header,
+    print_warn,
+)
 
 from .builder import build_database_model
 from .corrections import load_corrections
@@ -81,7 +88,13 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_CORRECTIONS,
         help="原始トポロジ処理後に適用する修正ファイル（既定: build/correction.txt）",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="手動補正や警告の詳細メタデータを全件表示する",
+    )
     return parser.parse_args()
+
 
 def print_summary(
     connection: sqlite3.Connection,
@@ -92,165 +105,82 @@ def print_summary(
     parallel_direction_assignments: list[ParallelDirectionAssignment],
     parallel_direction_skips: list[ParallelDirectionSkip],
     passenger_summary: PassengerAggregationSummary,
+    *,
+    verbose: bool = False,
 ) -> None:
-    tables = [
-        "rail_line",
-        "rail_line_component",
-        "station_group",
-        "station",
-        "station_component",
-        "station_anchor",
-        "network_node",
-        "atomic_segment",
-        "graph_edge",
-        "graph_edge_has_atomic_segment",
-        "station_connection",
-        "station_connection_has_graph_edge",
-        "operational_line",
-        "operational_line_stop",
-        "operational_edge",
-        "operational_edge_has_graph_edge",
-    ]
-    print(f"SQLite 作成完了: {output_path}")
-    for table in tables:
-        count = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        print(f"  {table}: {count:,}")
+    def _cnt(table: str) -> int:
+        return int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+
+    print_done(f"SQLite 作成完了: {output_path}")
     print(
-        "  S12-25 passengers "
-        f"({passenger_summary.source_record_count:,} source rows, 2024, "
-        "station_group.passengers):"
+        f"  物理層: 路線 {_cnt('rail_line'):,} / 駅グループ {_cnt('station_group'):,} / "
+        f"駅 {_cnt('station'):,} (アンカー {_cnt('station_anchor'):,}) / "
+        f"ノード {_cnt('network_node'):,} / 線分 {_cnt('atomic_segment'):,}"
     )
     print(
-        f"    available: {passenger_summary.available_group_count:,} / "
-        f"{passenger_summary.selected_group_count:,} groups"
+        f"  接続層: graph_edge {_cnt('graph_edge'):,} / station_connection {_cnt('station_connection'):,} / "
+        f"左側通行一方向区間 {len(parallel_direction_assignments):,} (スキップ {len(parallel_direction_skips):,})"
     )
     print(
-        "    NULL reasons: "
-        f"incomplete_primary={passenger_summary.incomplete_group_count:,}, "
-        f"primary_not_found={passenger_summary.missing_primary_group_count:,}, "
-        f"no_station={passenger_summary.no_station_group_count:,}, "
-        f"no_source_record={passenger_summary.no_source_record_group_count:,}"
+        f"  運行系統層: operational_line {_cnt('operational_line'):,} / "
+        f"停車駅 {_cnt('operational_line_stop'):,} / 接続 {_cnt('operational_edge'):,}"
     )
     print(
-        "    S12 mapping: "
-        f"stationCode={passenger_summary.mapped_by_station_code:,}, "
-        f"geometry={passenger_summary.mapped_by_geometry:,}, "
-        f"groupCode={passenger_summary.mapped_by_group_code:,}, "
-        f"unmatched_active={passenger_summary.unmatched_active_record_count:,}"
+        "  2024年乗降客数 (S12-25): "
+        f"利用可能 {passenger_summary.available_group_count:,} / {passenger_summary.selected_group_count:,} 組 "
+        f"(欠測: 未公開/データなし={passenger_summary.incomplete_group_count:,}, "
+        f"主記録なし={passenger_summary.missing_primary_group_count:,}, "
+        f"駅なし={passenger_summary.no_station_group_count:,})"
     )
-    print(
-        "    excluded source rows: "
-        f"duplicate_elsewhere={passenger_summary.ignored_duplicate_record_count:,}, "
-        f"no_station={passenger_summary.ignored_no_station_record_count:,}"
-    )
-    print(f"  corrections_applied: {len(applied_corrections):,}")
-    for correction in applied_corrections:
-        if isinstance(correction, AppliedSplitMergeCorrection):
-            source_pairs = " ".join(
-                f"{first}+{second}"
-                for first, second in correction.source_edge_pairs
-            )
-            merged = ", ".join(
-                f"graph_edge#{edge_id} ({distance_m:.3f}m)"
-                for edge_id, distance_m in zip(
-                    correction.merged_edge_ids, correction.distance_ms
+    um_cnt = sum(1 for c in applied_corrections if not isinstance(c, AppliedSplitMergeCorrection))
+    sm_cnt = len(applied_corrections) - um_cnt
+    skip_suffix = f" / スキップ {len(skipped_corrections):,} 件" if skipped_corrections else ""
+    print(f"  手動補正: {len(applied_corrections):,} 件適用 (UM={um_cnt}, SM={sm_cnt}){skip_suffix}")
+
+    if verbose:
+        for correction in applied_corrections:
+            if isinstance(correction, AppliedSplitMergeCorrection):
+                source_pairs = " ".join(f"{a}+{b}" for a, b in correction.source_edge_pairs)
+                print_dim(f"    line {correction.line_no}: SM node={correction.junction_node_id} pairs={source_pairs}")
+            else:
+                source_path = " ".join(
+                    f"{edge_id}{'+' if forward else '-'}" for edge_id, forward in correction.source_edge_refs
                 )
-            )
-            print(
-                f"    line {correction.line_no}: SM "
-                f"node={correction.junction_node_id} pairs={source_pairs} -> "
-                f"{merged}, split_node#{correction.split_node_id}"
-            )
+                print_dim(f"    line {correction.line_no}: UM node={correction.junction_node_id} path={source_path}")
+
+    if issues:
+        code_summary = ", ".join(
+            f"{code}={count}" for code, count in Counter(issue.issue_code for issue in issues).most_common()
+        )
+        print_warn(f"構築時警告 {len(issues):,} 件（SQLite非保存）: {code_summary}")
+        if verbose:
+            for index, issue in enumerate(issues, start=1):
+                details = ", ".join(f"{k}={v}" for k, v in (issue.details or {}).items())
+                print_dim(f"    [{index}] {issue.issue_code}: {issue.message} ({details})")
         else:
-            source_path = " ".join(
-                f"{edge_id}{'+' if forward else '-'}"
-                for edge_id, forward in correction.source_edge_refs
-            )
-            print(
-                f"    line {correction.line_no}: UM "
-                f"node={correction.junction_node_id} path={source_path} -> "
-                f"graph_edge#{correction.merged_edge_id}, "
-                f"split_node#{correction.split_node_id}, "
-                f"distance={correction.distance_m:.3f}m"
-            )
-    if skipped_corrections:
-        print(f"  corrections_skipped: {len(skipped_corrections):,}")
-        for correction in skipped_corrections:
-            command = "SM" if isinstance(correction, SplitMergeCorrection) else "UM"
-            print(
-                f"    line {correction.line_no}: {command} "
-                f"node={correction.junction_node_id} "
-                "(--line-name build では完全版DBのIDを解決できないため)"
-            )
-    print(
-        "  left_running_parallel_corridors: "
-        f"{len(parallel_direction_assignments):,} applied / "
-        f"{len(parallel_direction_skips):,} skipped"
-    )
-    if parallel_direction_assignments:
-        method_counts = Counter(
-            assignment.method for assignment in parallel_direction_assignments
-        )
-        print(
-            "    methods: "
-            + ", ".join(
-                f"{method}={count:,}" for method, count in method_counts.items()
-            )
-        )
-    for skipped in parallel_direction_skips[:10]:
-        print(
-            f"    SKIP component#{skipped.line_component_id} "
-            f"node#{skipped.node_a_id}<->node#{skipped.node_b_id} "
-            f"edges={skipped.edge_ids}: {skipped.reason}"
-        )
-    if len(parallel_direction_skips) > 10:
-        print(f"    ... 他 {len(parallel_direction_skips) - 10:,} 件")
-    print(f"  build_warnings (SQLiteには保存しません): {len(issues):,}")
-    for issue_code, count in Counter(
-        issue.issue_code for issue in issues
-    ).most_common():
-        print(f"    {issue_code}: {count:,}")
-    for index, issue in enumerate(issues, start=1):
-        entity = ""
-        if issue.entity_table is not None:
-            entity = f" entity={issue.entity_table}"
-            if issue.entity_id is not None:
-                entity += f"#{issue.entity_id}"
-        print(f"    [{index}] {issue.severity.upper()} {issue.issue_code}{entity}")
-        print(f"        {issue.message}")
-        if issue.details:
-            details = ", ".join(
-                f"{key}={value}" for key, value in issue.details.items()
-            )
-            print(f"        {details}")
+            print_dim("    詳細を確認するには --verbose を付けて実行してください。")
 
 
 def main() -> None:
     args = parse_args()
+    print_task_header("鉄道ネットワークDB構築 (rail_data.build.main)")
     input_path = locate_input(args.input)
     s12_input_path = locate_s12_input(args.s12_input)
     corrections = load_corrections(args.corrections)
     output_path = args.output.expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
-        print(f"既存 SQLite を置き換えます: {output_path}")
+        print_dim(f"既存 SQLite を置き換えます: {output_path}")
 
-    print(f"N02 読込: {input_path}")
-    print(
-        f"修正読込: {args.corrections.expanduser().resolve()} "
-        f"({len(corrections):,} 件)"
-    )
+    print_section("1. 原料データ解析 (N02-24 / S12-25)")
     curves, sections, stations = parse_n02(input_path)
     print(
-        f"解析: {len(curves):,} curves / {len(sections):,} sections / "
-        f"{len(stations):,} station features"
+        f"  N02-24: {len(curves):,} curves / {len(sections):,} sections / "
+        f"{len(stations):,} stations (補正 {len(corrections):,} 件)"
     )
-    print(f"S12 読込: {s12_input_path}")
     s12_curves, s12_stations = parse_s12_2024(s12_input_path)
-    print(
-        f"S12 解析: {len(s12_curves):,} curves / "
-        f"{len(s12_stations):,} passenger features (2024)"
-    )
+    print(f"  S12-25: {len(s12_stations):,} passenger features (2024)")
+    print_section("2. トポロジ構築・乗降客数統合・検証")
     selected_line_names = None if not args.line_name else set(args.line_name)
     model = build_database_model(
         curves,
@@ -308,6 +238,7 @@ def main() -> None:
                 parallel_direction_assignments,
                 parallel_direction_skips,
                 passenger_summary,
+                verbose=args.verbose,
             )
             print_validation_summary(passenger_validation_summary)
         os.replace(temp_path, output_path)

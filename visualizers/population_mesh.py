@@ -17,6 +17,7 @@ from population_data.schema import (
     connect_database,
 )
 from rail_data.paths import POPULATION_DB_PATH, PROJECT_ROOT
+from shared.console import print_done, print_error, print_task_header
 
 
 @dataclass(slots=True)
@@ -430,18 +431,19 @@ def create_visualizer(
     output = output_path.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(html_document(payload), encoding="utf-8")
-    print(f"HTML 出力: {output}")
-    print(f"  population meshes: {len(rows):,}")
-    print(f"  rail segments: {len(rails):,}")
-    print(f"  station anchors: {len(stations):,}")
+    print_done(
+        f"HTML 出力: {output} "
+        f"(メッシュ {len(rows):,} / 軌道 {len(rails):,} / 駅 {len(stations):,})"
+    )
 
 
 def main() -> int:
     args = parse_args()
+    print_task_header("人口メッシュ検証・可視化 (visualizers.population_mesh)")
     try:
         connection = connect_database(args.database)
     except (OSError, PopulationSchemaMismatchError, sqlite3.Error) as exc:
-        print(f"[ERROR] {exc}")
+        print_error(str(exc))
         return 1
     try:
         results = validate_database(connection)
@@ -460,7 +462,7 @@ def main() -> int:
         )
         create_visualizer(connection, primary_codes, args.rail_db, output)
     except (OSError, ValueError, sqlite3.Error) as exc:
-        print(f"[ERROR] {exc}")
+        print_error(str(exc))
         return 1
     finally:
         connection.close()

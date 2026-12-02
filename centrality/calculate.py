@@ -1,4 +1,4 @@
-"""centrality/calculate.py - ネットワーク構造中心性（Betweenness & Harmonic）計算・更新モジュール"""
+"""centrality/calculate.py - 駅グループ単位ネットワーク構造中心性（Betweenness & Harmonic）計算・更新モジュール"""
 
 from __future__ import annotations
 
@@ -8,7 +8,15 @@ import sqlite3
 import time
 from pathlib import Path
 
-from shared.params import DEFAULT_PARAMS, DEFAULT_TIME_CUTOFF_S, NetworkParams
+from shared.console import (
+    clear_progress,
+    print_dim,
+    print_done,
+    print_section,
+    print_task_header,
+    render_progress,
+)
+from shared.params import DEFAULT_TIME_CUTOFF_S, NetworkParams
 from shared.pathfinding import RailwayGraph
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -18,12 +26,8 @@ _UNSET = object()
 
 
 def ensure_centrality_columns(connection: sqlite3.Connection) -> None:
-    """station の地域カラムおよび operational_line_stop の中心性・地域カラムが存在することを確認する。"""
+    """station_group の構造中心性カラムが存在することを確認する。"""
     cur = connection.cursor()
-    columns = {row[1] for row in cur.execute("PRAGMA table_info(station)")}
-    if "region" not in columns:
-        cur.execute("ALTER TABLE station ADD COLUMN region TEXT CHECK(region IN ('tokyo', 'kinki'))")
-
     has_op_stop = (
         cur.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operational_line_stop'"
@@ -35,69 +39,126 @@ def ensure_centrality_columns(connection: sqlite3.Connection) -> None:
             "operational_line_stop table is missing; centrality calculation requires the operational topology."
         )
 
-    ols_columns = {row[1] for row in cur.execute("PRAGMA table_info(operational_line_stop)")}
-    if "betweenness_centrality" not in ols_columns:
-        cur.execute("ALTER TABLE operational_line_stop ADD COLUMN betweenness_centrality REAL DEFAULT 0.0")
-    if "harmonic_centrality" not in ols_columns:
-        cur.execute("ALTER TABLE operational_line_stop ADD COLUMN harmonic_centrality REAL DEFAULT 0.0")
-    if "region" not in ols_columns:
-        cur.execute("ALTER TABLE operational_line_stop ADD COLUMN region TEXT CHECK(region IN ('tokyo', 'kinki'))")
-    if "regional_betweenness_centrality" not in ols_columns:
-        cur.execute("ALTER TABLE operational_line_stop ADD COLUMN regional_betweenness_centrality REAL")
-    if "regional_harmonic_centrality" not in ols_columns:
-        cur.execute("ALTER TABLE operational_line_stop ADD COLUMN regional_harmonic_centrality REAL")
+    sg_columns = {row[1] for row in cur.execute("PRAGMA table_info(station_group)")}
+    if "region" not in sg_columns:
+        cur.execute(
+            "ALTER TABLE station_group ADD COLUMN region TEXT CHECK(region IN ('tokyo', 'kinki'))"
+        )
+    if "betweenness_centrality" not in sg_columns:
+        cur.execute(
+            "ALTER TABLE station_group ADD COLUMN betweenness_centrality REAL DEFAULT 0.0"
+        )
+    if "harmonic_centrality" not in sg_columns:
+        cur.execute(
+            "ALTER TABLE station_group ADD COLUMN harmonic_centrality REAL DEFAULT 0.0"
+        )
+    if "regional_betweenness_centrality" not in sg_columns:
+        cur.execute(
+            "ALTER TABLE station_group ADD COLUMN regional_betweenness_centrality REAL"
+        )
+    if "regional_harmonic_centrality" not in sg_columns:
+        cur.execute(
+            "ALTER TABLE station_group ADD COLUMN regional_harmonic_centrality REAL"
+        )
     connection.commit()
 
 
-def compute_centralities(
+def load_stop_to_group(
+    connection: sqlite3.Connection,
+    region: str | None = None,
+) -> dict[int, int]:
+    """operational_line_stop.id -> station_group.id の対応辞書を読み込む。"""
+    where_clause = ""
+    params: tuple[object, ...] = ()
+    if region in ("tokyo", "kinki"):
+        where_clause = "WHERE sg.region = ?"
+        params = (region,)
+    return {
+        int(stop_id): int(group_id)
+        for stop_id, group_id in connection.execute(
+            f"""
+            SELECT ols.id, s.group_id
+            FROM operational_line_stop AS ols
+            JOIN station_anchor AS a ON a.id = ols.station_anchor_id
+            JOIN station_component AS sc ON sc.id = a.station_component_id
+            JOIN station AS s ON s.id = sc.station_id
+            JOIN station_group AS sg ON sg.id = s.group_id
+            {where_clause}
+            """,
+            params,
+        )
+    }
+
+
+def compute_group_centralities(
     graph: RailwayGraph,
+    stop_to_group: dict[int, int],
     time_cutoff_s: float | None | object = _UNSET,
 ) -> tuple[dict[int, float], dict[int, float]]:
     """
-    Brandesのアルゴリズムを用いて加重ネットワークの媒介中心性（Betweenness Centrality）を計算し、
-    最短経路探索と同時に正規化調和中心性（Harmonic Centrality）を算出する。
-    time_cutoff_s が指定された場合（または graph.params.time_cutoff_s が設定されている場合）、
-    その時間閾値（秒）以内の到達可能駅ペアのみを対象として計算を行う。
+    運行系統グラフ（operational_line_stop）上の最短時間探索を維持しつつ、
+    出発地・目的地・通過計上をすべて station_group 単位に統一した群組中心性
+    （Group Betweenness / Group Harmonic Centrality）を厳密算出する。
+
+    - 出発駅グループ G_s 内の全停車駅から同時に最短経路探索（Multi-Source Dijkstra）を実行
+    - 目的駅グループ G_t への最短時間は d(G_s, G_t) = min_{u in G_s, v in G_t} d(u, v) とし、
+      1 駅グループ対につき厳密に 1 ペアのみ計上
+    - 途中通過駅グループ G_m についてはグループ外から初めて進入する境界辺でのみ加算し、
+      同一駅グループ内の路線乗換による二重計上を完全に排除
     """
     cutoff: float | None = (
         graph.params.time_cutoff_s if time_cutoff_s is _UNSET else time_cutoff_s  # type: ignore[assignment]
     )
 
-    nodes = list(graph.adj.keys())
-    num_nodes = len(nodes)
-    if num_nodes <= 2:
-        return {n: 0.0 for n in nodes}, {n: 0.0 for n in nodes}
+    group_to_stops: dict[int, list[int]] = {}
+    for stop_id in graph.adj.keys():
+        gid = stop_to_group.get(stop_id)
+        if gid is not None:
+            group_to_stops.setdefault(gid, []).append(stop_id)
 
-    betweenness: dict[int, float] = {node: 0.0 for node in nodes}
-    harmonic: dict[int, float] = {node: 0.0 for node in nodes}
+    groups = sorted(group_to_stops.keys())
+    num_groups = len(groups)
+    if num_groups <= 2:
+        return {g: 0.0 for g in groups}, {g: 0.0 for g in groups}
 
-    scale = 1.0 / ((num_nodes - 1) * (num_nodes - 2)) if num_nodes > 2 else 1.0
-    cutoff_label = f"{cutoff:.0f}秒 ({cutoff / 60.0:.0f}分)" if cutoff is not None else "なし（全域）"
+    group_betweenness: dict[int, float] = {g: 0.0 for g in groups}
+    group_harmonic: dict[int, float] = {g: 0.0 for g in groups}
+    scale = 1.0 / ((num_groups - 1) * (num_groups - 2))
+    cutoff_label = (
+        f"{cutoff:.0f}秒 ({cutoff / 60.0:.0f}分)"
+        if cutoff is not None
+        else "なし（全域）"
+    )
 
-    print(f"全{num_nodes}駅のネットワーク構造中心性を計算開始（時間制限: {cutoff_label}）...")
+    print_dim(f"  対象: {num_groups:,} 駅グループ / 時間制限: {cutoff_label}")
     start_time = time.time()
-    report_interval = max(1, num_nodes // 10)
+    report_interval = max(1, num_groups // 20)
+    adj = graph.adj
 
-    for idx, s in enumerate(nodes):
+    for idx, gs in enumerate(groups):
         if idx > 0 and idx % report_interval == 0:
             elapsed = time.time() - start_time
-            progress = (idx / num_nodes) * 100
-            eta = (elapsed / idx) * (num_nodes - idx)
-            print(f"  進捗: {progress:5.1f}% ({idx}/{num_nodes}) - 経過: {elapsed:.1f}s / 残り予測: {eta:.1f}s")
+            if elapsed >= 2.0:
+                render_progress(idx, num_groups, elapsed)
 
-        # 1. Forward Dijkstra from source s (with optional time cutoff)
-        dist: dict[int, float] = {s: 0.0}
-        sigma: dict[int, float] = {s: 1.0}
-        pred: dict[int, list[int]] = {s: []}
+        # 1. Multi-source Dijkstra from all operational stops belonging to source group gs
+        dist: dict[int, float] = {}
+        sigma: dict[int, float] = {}
+        pred: dict[int, list[int]] = {}
         order: list[int] = []
-        heap: list[tuple[float, int]] = [(0.0, s)]
+        heap: list[tuple[float, int]] = []
+        for u in group_to_stops[gs]:
+            dist[u] = 0.0
+            sigma[u] = 1.0
+            pred[u] = []
+            heap.append((0.0, u))
 
         while heap:
             d, u = heapq.heappop(heap)
             if d > dist.get(u, float("inf")):
                 continue
             order.append(u)
-            for v, cost, _, _ in graph.adj.get(u, ()):
+            for v, cost, _, _ in adj.get(u, ()):
                 alt = d + cost
                 if cutoff is not None and alt > cutoff + 1e-9:
                     continue
@@ -111,69 +172,63 @@ def compute_centralities(
                     sigma[v] = sigma.get(v, 0.0) + sigma[u]
                     pred[v].append(u)
 
-        # 調和中心性 (Harmonic Centrality: 1 / (N - 1) * sum_{v != s, d(s,v) <= cutoff} 1 / d(s, v))
-        if num_nodes > 1:
-            inv_sum = sum(
-                1.0 / d_val for target, d_val in dist.items() if target != s and d_val > 0.0
-            )
-            harmonic[s] = inv_sum / (num_nodes - 1)
+        # 2. Minimum travel time to each reachable external group & harmonic centrality
+        min_dist_group: dict[int, float] = {}
+        for w, d_val in dist.items():
+            gw = stop_to_group.get(w)
+            if gw is None or gw == gs:
+                continue
+            prev_min = min_dist_group.get(gw)
+            if prev_min is None or d_val < prev_min:
+                min_dist_group[gw] = d_val
 
-        # 2. Backward Brandes accumulation
-        delta: dict[int, float] = {v: 0.0 for v in order}
+        inv_sum = sum(1.0 / d_val for d_val in min_dist_group.values() if d_val > 0.0)
+        group_harmonic[gs] = inv_sum / (num_groups - 1)
+
+        # 3. Assign total arrival weight 1.0 to each reachable target group's min-dist stops
+        sum_sigma_group: dict[int, float] = {}
+        arrival_nodes: list[tuple[int, int]] = []
+        for w, d_val in dist.items():
+            gw = stop_to_group.get(w)
+            if gw is None or gw == gs:
+                continue
+            if abs(d_val - min_dist_group[gw]) <= 1e-9:
+                sum_sigma_group[gw] = sum_sigma_group.get(gw, 0.0) + sigma[w]
+                arrival_nodes.append((w, gw))
+
+        init_weight: dict[int, float] = {}
+        for w, gw in arrival_nodes:
+            denom = sum_sigma_group[gw]
+            if denom > 0.0:
+                init_weight[w] = sigma[w] / denom
+
+        # 4. Boundary-entry Brandes backward accumulation (zero double-counting on internal transfers)
+        delta: dict[int, float] = {w: 0.0 for w in order}
         for w in reversed(order):
+            gw = stop_to_group.get(w)
+            if gw is None or gw == gs:
+                continue
+            sig_w = sigma[w]
+            if sig_w <= 0.0:
+                continue
+            inv_sig_w = 1.0 / sig_w
+            through_w = delta[w]
+            total_w = init_weight.get(w, 0.0) + through_w
             for v in pred.get(w, ()):
-                if sigma[w] > 0:
-                    delta[v] += (sigma[v] / sigma[w]) * (1.0 + delta[w])
-            if w != s:
-                betweenness[w] += delta[w]
+                ratio = sigma[v] * inv_sig_w
+                delta[v] += ratio * total_w
+                if stop_to_group.get(v) != gw:
+                    group_betweenness[gw] += ratio * through_w
 
+    clear_progress()
     total_time = time.time() - start_time
-    print(f"中心性計算完了（総所要時間: {total_time:.2f}秒）")
+    print_done(f"群組中心性計算完了: {num_groups:,} 駅グループ ({total_time:.2f}s)")
 
-    # 媒介中心性の正規化および丸め処理
-    for node in betweenness:
-        betweenness[node] = round(betweenness[node] * scale, 8)
-        harmonic[node] = round(harmonic[node], 8)
+    for gid in group_betweenness:
+        group_betweenness[gid] = round(group_betweenness[gid] * scale, 8)
+        group_harmonic[gid] = round(group_harmonic[gid], 8)
 
-    return betweenness, harmonic
-
-
-def _sync_station_regions_from_stops(connection: sqlite3.Connection) -> None:
-    """operational_line_stop.region (直接アンカー優先、station_group フォールバック) を station.region へ反映する。"""
-    has_ols_region = any(
-        row[1] == "region"
-        for row in connection.execute("PRAGMA table_info(operational_line_stop)")
-    )
-    if not has_ols_region:
-        return
-    connection.execute(
-        """
-        UPDATE station
-        SET region = CASE
-            WHEN EXISTS (
-                SELECT 1
-                FROM station_component AS sc
-                JOIN station_anchor AS a ON a.station_component_id = sc.id
-                JOIN operational_line_stop AS ols ON ols.station_anchor_id = a.id
-                WHERE sc.station_id = station.id
-            ) THEN (
-                SELECT MIN(ols.region)
-                FROM station_component AS sc
-                JOIN station_anchor AS a ON a.station_component_id = sc.id
-                JOIN operational_line_stop AS ols ON ols.station_anchor_id = a.id
-                WHERE sc.station_id = station.id AND ols.region IS NOT NULL
-            )
-            ELSE (
-                SELECT MIN(ols2.region)
-                FROM station AS s2
-                JOIN station_component AS sc2 ON sc2.station_id = s2.id
-                JOIN station_anchor AS a2 ON a2.station_component_id = sc2.id
-                JOIN operational_line_stop AS ols2 ON ols2.station_anchor_id = a2.id
-                WHERE s2.group_id = station.group_id AND ols2.region IS NOT NULL
-            )
-        END
-        """
-    )
+    return group_betweenness, group_harmonic
 
 
 def _compute_and_write_regional(
@@ -182,30 +237,27 @@ def _compute_and_write_regional(
     time_cutoff_s: float | None,
     reg: str,
 ) -> int:
-    """指定地域 (tokyo / kinki) のみのサブグラフで中心性を算出し、regional_* カラムを更新する。"""
-    print(f"地域別中心性を算出中 ({reg})...")
+    """指定地域 (tokyo / kinki) のみのサブグラフで駅グループ群組中心性を算出し更新する。"""
+    reg_label = "首都圏 (tokyo)" if reg == "tokyo" else "近畿圏 (kinki)"
+    print_section(f"地域別群組中心性: {reg_label}")
     reg_graph = RailwayGraph(connection, params=params, region=reg)
-    reg_bc, reg_hc = compute_centralities(reg_graph, time_cutoff_s=time_cutoff_s)
-
-    target_stop_ids = [
-        row[0]
-        for row in connection.execute(
-            "SELECT id FROM operational_line_stop WHERE region = ?", (reg,)
-        )
-    ]
-    stop_rows = [
-        (reg_bc.get(stop_id, 0.0), reg_hc.get(stop_id, 0.0), stop_id)
-        for stop_id in target_stop_ids
+    stop_to_group = load_stop_to_group(connection, region=reg)
+    reg_gbc, reg_ghc = compute_group_centralities(
+        reg_graph, stop_to_group, time_cutoff_s=time_cutoff_s
+    )
+    target_group_ids = sorted(set(stop_to_group.values()))
+    group_rows = [
+        (reg_gbc.get(gid, 0.0), reg_ghc.get(gid, 0.0), gid) for gid in target_group_ids
     ]
     connection.executemany(
         """
-        UPDATE operational_line_stop
+        UPDATE station_group
         SET regional_betweenness_centrality = ?, regional_harmonic_centrality = ?
         WHERE id = ?
         """,
-        stop_rows,
+        group_rows,
     )
-    return len(stop_rows)
+    return len(group_rows)
 
 
 def calculate_and_update_centrality(
@@ -213,9 +265,17 @@ def calculate_and_update_centrality(
     time_cutoff_s: float | None = DEFAULT_TIME_CUTOFF_S,
     region: str | None = None,
 ) -> None:
-    """運営停車駅 (operational_line_stop) の構造中心性（全国および地域別）を算出し、SQLiteへ保存する。"""
+    """駅グループ (station_group) の構造中心性（全国および地域別）を算出し、SQLiteへ保存する。"""
     db_file = Path(db_path).resolve()
-    print(f"データベース接続: {db_file}")
+    cutoff_desc = (
+        f"{time_cutoff_s / 60.0:.0f}分カットオフ"
+        if time_cutoff_s is not None
+        else "時間制限なし"
+    )
+    print_task_header(
+        "構造中心性算出 (centrality.calculate)",
+        f"{db_file.name} / {cutoff_desc} / region={region or 'all+tokyo+kinki'}",
+    )
 
     params = NetworkParams(time_cutoff_s=time_cutoff_s)
     region_filter = region if region in ("tokyo", "kinki") else None
@@ -223,48 +283,48 @@ def calculate_and_update_centrality(
         ensure_centrality_columns(con)
 
         if region_filter is None:
+            print_section("全国群組中心性 (all)")
             graph = RailwayGraph(con, params=params, region=None)
-            betweenness, harmonic = compute_centralities(graph, time_cutoff_s=time_cutoff_s)
-            print("operational_line_stop テーブルへ全国中心性指標を書き込み中...")
-            all_stop_ids = [
-                row[0] for row in con.execute("SELECT id FROM operational_line_stop")
-            ]
-            stop_rows = [
-                (betweenness.get(stop_id, 0.0), harmonic.get(stop_id, 0.0), stop_id)
-                for stop_id in all_stop_ids
+            all_stop_to_group = load_stop_to_group(con, region=None)
+            gbc, ghc = compute_group_centralities(
+                graph, all_stop_to_group, time_cutoff_s=time_cutoff_s
+            )
+            all_group_ids = [
+                row[0] for row in con.execute("SELECT id FROM station_group")
             ]
             con.executemany(
                 """
-                UPDATE operational_line_stop
+                UPDATE station_group
                 SET betweenness_centrality = ?, harmonic_centrality = ?
                 WHERE id = ?
                 """,
-                stop_rows,
+                [(gbc.get(gid, 0.0), ghc.get(gid, 0.0), gid) for gid in all_group_ids],
             )
-            print(f"{len(stop_rows)}運営停車駅の全国中心性指標を更新しました。")
 
-        _sync_station_regions_from_stops(con)
-        con.execute(
-            """
-            UPDATE operational_line_stop
-            SET regional_betweenness_centrality = NULL, regional_harmonic_centrality = NULL
-            WHERE region IS NULL
-            """
+            con.execute(
+                """
+                UPDATE station_group
+                SET regional_betweenness_centrality = NULL, regional_harmonic_centrality = NULL
+                """
+            )
+
+        target_regions = (
+            ("tokyo", "kinki") if region_filter is None else (region_filter,)
         )
-
-        target_regions = ("tokyo", "kinki") if region_filter is None else (region_filter,)
         for reg in target_regions:
-            count = _compute_and_write_regional(con, params, time_cutoff_s, reg)
-            print(f"  {reg}: {count}運営停車駅の地域別中心性を更新しました。")
+            _compute_and_write_regional(con, params, time_cutoff_s, reg)
 
         con.commit()
+    print_done(f"構造中心性を保存しました: {db_file}")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="鉄道ネットワークの媒介中心性・調和中心性を算出し、SQLiteを更新します。"
+        description="鉄道ネットワークの媒介中心性・調和中心性（駅グループ単位）を算出し、SQLiteを更新します。"
     )
-    parser.add_argument("--database", type=Path, default=DEFAULT_DB, help="対象SQLiteデータベースパス")
+    parser.add_argument(
+        "--database", type=Path, default=DEFAULT_DB, help="対象SQLiteデータベースパス"
+    )
     parser.add_argument(
         "--time-cutoff",
         type=float,

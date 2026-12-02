@@ -9,6 +9,13 @@ import time
 from pathlib import Path
 from typing import Iterable
 
+from shared.console import (
+    clear_progress,
+    print_dim,
+    print_done,
+    print_task_header,
+    render_progress,
+)
 from shared.pathfinding import RailwayGraph
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -43,11 +50,13 @@ def calculate_all_shortest_paths(
     全駅間の最短時間経路コストを算出し、station_shortest_path テーブルへ一括保存する。
     """
     db_file = Path(db_path).resolve()
-    print(f"データベース接続: {db_file}")
+    print_task_header(
+        "最短時間経路コスト算出 (detour.calculate)",
+        f"{db_file.name} / region={region or 'all'}",
+    )
 
     with sqlite3.connect(db_file) as con:
         ensure_shortest_path_table(con)
-        print("RailwayGraph（運營経路探索グラフ）構築中...")
         graph = RailwayGraph(con, region=region)
 
         all_nodes = list(graph.adj.keys())
@@ -60,19 +69,18 @@ def calculate_all_shortest_paths(
             sources = sources[:limit]
 
         total_sources = len(sources)
-        print(f"全{total_sources}駅からの最短時間経路コストを算出します...")
+        print_dim(f"  対象出発ノード: {total_sources:,} 件")
 
         inserted_count = 0
         batch: list[tuple[int, int, float]] = []
         start_time = time.time()
-        report_interval = max(1, total_sources // 10)
+        report_interval = max(1, total_sources // 20)
 
         for idx, s in enumerate(sources):
             if idx > 0 and idx % report_interval == 0:
                 elapsed = time.time() - start_time
-                progress = (idx / total_sources) * 100
-                eta = (elapsed / idx) * (total_sources - idx)
-                print(f"  進捗: {progress:5.1f}% ({idx}/{total_sources}) - 経過: {elapsed:.1f}s / 残り予測: {eta:.1f}s（一時保存: {len(batch) + inserted_count}件）")
+                if elapsed >= 2.0:
+                    render_progress(idx, total_sources, elapsed)
 
             # Single-source Dijkstra
             dist: dict[int, float] = {s: 0.0}
@@ -108,8 +116,9 @@ def calculate_all_shortest_paths(
             inserted_count += len(batch)
             batch.clear()
 
+        clear_progress()
         total_time = time.time() - start_time
-        print(f"最短経路コストの計算と保存が完了しました（全{inserted_count}件、所要時間: {total_time:.2f}秒）")
+        print_done(f"最短経路コスト保存完了: {inserted_count:,} 件 ({total_time:.2f}s)")
         return inserted_count
 
 

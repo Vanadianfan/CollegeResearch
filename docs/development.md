@@ -7,7 +7,7 @@ python3 setup.py
 # 啟用虛擬環境
 source .venv/bin/activate
 
-# 建立 SQLite 鐵路網、計算中心性（operational_line_stop 全國／地域別）、檢驗並可視化
+# 建立 SQLite 鐵路網、計算中心性（station_group 全國／地域別）、檢驗並可視化
 python -m rail_data.build.main
 python -m centrality.calculate
 python -m visualizers.network_db --check-only
@@ -21,8 +21,9 @@ python -m centrality.sensitivity --region tokyo --cutoff --force
 python -m centrality.sensitivity --region kinki --unbounded --force
 python -m centrality.sensitivity --region all --cutoff --force
 
-# 下載、整理並檢查2020年250m人口資料
+# 下載、整理並檢查2020年250m人口資料，並計算各車站群（station_group）距離減衰周邊人口
 python scripts/download_population_data.py
 python -m population_data.build
+python -m population_data.calculate
 python -m visualizers.population_mesh --open
 ```

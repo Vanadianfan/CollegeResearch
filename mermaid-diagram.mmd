@@ -7,15 +7,15 @@ flowchart TB
     subgraph ZONE_EKI["③ ekidata 營運路線網路層"]
         direction TB
         OL["operational_line<br/>營運路線基本定義與形態"]:::operational
-        OLS["operational_line_stop<br/>停靠站序與都道府縣歸屬<br/>全域／區域內中心性指標"]:::operational
+        OLS["operational_line_stop<br/>停靠站序與都道府縣代碼"]:::operational
         OE["operational_edge<br/>相鄰停靠站區間、距離與耗時"]:::operational
         OEHAS["operational_edge_has_<br/>graph_edge<br/>營運區間經過的壓縮邊序列"]:::operational
     end
 
     subgraph ZONE_PHYS["① 共用物理鐵道層（車站實體與軌道拓樸）"]
         direction TB
-        SG["station_group<br/>車站群組與乘降客數"]:::phys
-        S["station<br/>各路線上的車站實體<br/>都市圈歸屬（僅作可視化區分）"]:::phys
+        SG["station_group<br/>車站群組、都市圏歸屬、中點座標、<br/>乘降客數、周邊人口與群組中心性"]:::phys
+        S["station<br/>各路線上的車站實體"]:::phys
         SC["station_component<br/>車站線段的連通元件"]:::phys
         SA["station_anchor<br/>車站在軌道上的代表點"]:::phys
         NN["network_node<br/>端點、轉折與分岔節點"]:::phys

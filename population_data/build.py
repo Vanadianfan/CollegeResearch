@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from rail_data.paths import POPULATION_DB_PATH, POPULATION_RAW_ROOT
+from shared.console import print_done, print_error, print_task_header
 
 from .mesh import fifth_mesh_bounds
 from .schema import POPULATION_SCHEMA_VERSION
@@ -120,6 +121,7 @@ def populate(connection: sqlite3.Connection, raw_root: Path) -> tuple[int, int]:
 
 
 def build_database(raw_root: Path, output_path: Path) -> None:
+    print_task_header("250m 人口メッシュDB構築 (population_data.build)")
     input_path = raw_root.expanduser().resolve()
     output = output_path.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -139,10 +141,11 @@ def build_database(raw_root: Path, output_path: Path) -> None:
 
         validate_database_against_raw(temp_path, input_path)
         os.replace(temp_path, output)
-        print(f"SQLite 作成完了: {output}")
-        print(f"  population_mesh: {count:,}")
-        print(f"  population total: {population_sum:,}")
-        print(f"  source archives: {len(population_archives(input_path)):,}")
+        print_done(
+            f"SQLite 作成完了: {output} "
+            f"({count:,} メッシュ / 総人口 {population_sum:,} 人 / "
+            f"元ZIP {len(population_archives(input_path)):,} 件)"
+        )
     except Exception:
         temp_path.unlink(missing_ok=True)
         raise

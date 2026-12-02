@@ -6,7 +6,7 @@ import heapq
 import sqlite3
 from typing import Any
 
-from .params import DEFAULT_PARAMS, NetworkParams
+from .params import DEFAULT_PARAMS, REGION_PREF_CODES, NetworkParams
 from .transfer import (
     calculate_transfer_cost,
     fast_distance_m,
@@ -61,8 +61,13 @@ class RailwayGraph:
             where_clause = ""
             sql_params: tuple[object, ...] = ()
             if self.region is not None:
-                where_clause = "AND s_from.region = ? AND s_to.region = ?"
-                sql_params = (self.region, self.region)
+                pref_codes = REGION_PREF_CODES[self.region]
+                placeholders = ", ".join("?" for _ in pref_codes)
+                where_clause = (
+                    f"AND s_from.pref_code IN ({placeholders}) "
+                    f"AND s_to.pref_code IN ({placeholders})"
+                )
+                sql_params = (*pref_codes, *pref_codes)
 
             cur.execute(
                 f"""

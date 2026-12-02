@@ -6,7 +6,7 @@ import math
 import sqlite3
 from typing import Any
 
-from .params import DEFAULT_PARAMS, NetworkParams
+from .params import DEFAULT_PARAMS, REGION_PREF_CODES, NetworkParams
 
 # 參數設定（維持模組層級常數以確保舊代碼完全相容）
 WALK_SPEED_MPS = DEFAULT_PARAMS.walk_speed_mps
@@ -54,9 +54,11 @@ def get_all_operational_stop_coordinates(
     """
     where_clause = ""
     params: tuple[object, ...] = ()
-    if region and region in ("tokyo", "kinki"):
-        where_clause = "WHERE ols.region = ?"
-        params = (region,)
+    if region and region in REGION_PREF_CODES:
+        pref_codes = REGION_PREF_CODES[region]
+        placeholders = ", ".join("?" for _ in pref_codes)
+        where_clause = f"WHERE ols.pref_code IN ({placeholders})"
+        params = pref_codes
 
     query = f"""
         SELECT

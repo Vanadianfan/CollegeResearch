@@ -9,9 +9,17 @@ from pathlib import Path
 
 import pandas as pd
 
+from shared.console import (
+    print_dim,
+    print_done,
+    print_error,
+    print_report_header,
+    print_section,
+    print_task_header,
+)
 from shared.params import DEFAULT_TIME_CUTOFF_S, NetworkParams
 from shared.pathfinding import RailwayGraph
-from .calculate import compute_centralities
+from .calculate import compute_group_centralities, load_stop_to_group
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAIL_DB = PROJECT_ROOT / "rail_network.sqlite"
@@ -30,8 +38,12 @@ def build_sensitivity_db_path(
     return output_dir / f"network_sensitivity{region_part}_{mode_part}.sqlite"
 
 
-UNBOUNDED_OUTPUT_DB = build_sensitivity_db_path(DEFAULT_OUTPUT_DIR, region=None, mode="unbounded")
-CUTOFF_OUTPUT_DB = build_sensitivity_db_path(DEFAULT_OUTPUT_DIR, region=None, mode="cutoff")
+UNBOUNDED_OUTPUT_DB = build_sensitivity_db_path(
+    DEFAULT_OUTPUT_DIR, region=None, mode="unbounded"
+)
+CUTOFF_OUTPUT_DB = build_sensitivity_db_path(
+    DEFAULT_OUTPUT_DIR, region=None, mode="cutoff"
+)
 
 
 def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
@@ -130,7 +142,9 @@ def ensure_sensitivity_schema(out_con: sqlite3.Connection) -> None:
         cur.execute("DROP TABLE IF EXISTS station_centrality_result")
         cur.execute("DROP TABLE IF EXISTS scenario")
 
-    res_cols = {row[1] for row in cur.execute("PRAGMA table_info(station_centrality_result)")}
+    res_cols = {
+        row[1] for row in cur.execute("PRAGMA table_info(station_centrality_result)")
+    }
     expected_res_cols = {
         "scenario_id",
         "station_id",
@@ -188,7 +202,7 @@ def get_station_info(
     rail_con: sqlite3.Connection,
     region: str | None = None,
 ) -> dict[int, tuple[str, str]]:
-    """取得營運停車站點名稱與路線名稱字典: stop_id -> (stop_name, operational_line_name)"""
+    """取得駅グループ名稱與所屬運行路線摘要字典: group_id -> (display_name, operational_lines)"""
     cur = rail_con.cursor()
     has_op_stop = (
         cur.execute(
@@ -203,40 +217,55 @@ def get_station_info(
     if region in ("tokyo", "kinki"):
         rows = cur.execute(
             """
-            SELECT ols.id, ols.stop_name, ol.name
+            SELECT sg.id, sg.display_name, GROUP_CONCAT(DISTINCT ol.name)
             FROM operational_line_stop AS ols
             JOIN operational_line AS ol ON ol.id = ols.operational_line_id
-            WHERE ols.region = ?
+            JOIN station_anchor AS a ON a.id = ols.station_anchor_id
+            JOIN station_component AS sc ON sc.id = a.station_component_id
+            JOIN station AS s ON s.id = sc.station_id
+            JOIN station_group AS sg ON sg.id = s.group_id
+            WHERE sg.region = ?
+            GROUP BY sg.id
             """,
             (region,),
         )
     else:
         rows = cur.execute(
             """
-            SELECT ols.id, ols.stop_name, ol.name
+            SELECT sg.id, sg.display_name, GROUP_CONCAT(DISTINCT ol.name)
             FROM operational_line_stop AS ols
             JOIN operational_line AS ol ON ol.id = ols.operational_line_id
+            JOIN station_anchor AS a ON a.id = ols.station_anchor_id
+            JOIN station_component AS sc ON sc.id = a.station_component_id
+            JOIN station AS s ON s.id = sc.station_id
+            JOIN station_group AS sg ON sg.id = s.group_id
+            GROUP BY sg.id
             """
         )
-    return {int(row[0]): (row[1], row[2]) for row in rows.fetchall()}
+    return {int(row[0]): (row[1], row[2] or "") for row in rows.fetchall()}
 
 
-def upsert_scenario_metadata(out_con: sqlite3.Connection, scenario: NetworkParams) -> None:
+def upsert_scenario_metadata(
+    out_con: sqlite3.Connection, scenario: NetworkParams
+) -> None:
     """寫入或更新 scenario 元資料（包含三項 OAT 變動參數與時間截斷設定 time_cutoff_s）"""
-    out_con.execute("""
+    out_con.execute(
+        """
         INSERT OR REPLACE INTO scenario (
             scenario_id, name, description,
             max_transfer_distance_m, fixed_transfer_penalty_s, train_stop_penalty_s, time_cutoff_s
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (
-        scenario.name,
-        scenario.name,
-        scenario.description,
-        scenario.max_transfer_distance_m,
-        scenario.fixed_transfer_penalty_s,
-        scenario.train_stop_penalty_s,
-        scenario.time_cutoff_s,
-    ))
+    """,
+        (
+            scenario.name,
+            scenario.name,
+            scenario.description,
+            scenario.max_transfer_distance_m,
+            scenario.fixed_transfer_penalty_s,
+            scenario.train_stop_penalty_s,
+            scenario.time_cutoff_s,
+        ),
+    )
     out_con.commit()
 
 
@@ -256,44 +285,57 @@ def run_scenario(
         (scenario.name,),
     ).fetchone()
     if existing and not force:
-        print(f"[{scenario.name}] 已存在於結果庫中，跳過計算（使用 --force 可重新計算）。")
+        print_dim(f"  [{scenario.name}] 既存結果をスキップ（--force で再計算）")
         return
 
-    cutoff_str = f"{scenario.time_cutoff_s:.0f}s" if scenario.time_cutoff_s is not None else "None (全域)"
-    print(f"\n==================================================")
-    print(f"情境執行: {scenario.name} - {scenario.description}")
-    print(
-        f"  轉乘距離上限: {scenario.max_transfer_distance_m}m, "
-        f"固定轉乘懲罰: {scenario.fixed_transfer_penalty_s}s, "
-        f"停站懲罰: {scenario.train_stop_penalty_s}s, "
-        f"時間截斷: {cutoff_str}"
+    cutoff_str = (
+        f"{scenario.time_cutoff_s:.0f}s"
+        if scenario.time_cutoff_s is not None
+        else "制限なし"
     )
-    print(f"==================================================")
+    print_section(
+        f"シナリオ: {scenario.name} "
+        f"(D={scenario.max_transfer_distance_m:.0f}m / pen={scenario.fixed_transfer_penalty_s:.0f}s / "
+        f"stop={scenario.train_stop_penalty_s:.0f}s / cutoff={cutoff_str})"
+    )
 
     t0 = time.time()
     graph = RailwayGraph(rail_con, params=scenario, region=region)
-    print(f"路網建立完成 ({time.time() - t0:.2f}s) - 節點數: {len(graph.adj)}, 邊數: {sum(len(v) for v in graph.adj.values())}")
+    stop_to_group = load_stop_to_group(rail_con, region=region)
+    print_dim(
+        f"  路網構築 ({time.time() - t0:.2f}s): {len(graph.adj):,} 停車ノード / {sum(len(v) for v in graph.adj.values()):,} 辺"
+    )
 
-    bc_dict, hc_dict = compute_centralities(graph, time_cutoff_s=scenario.time_cutoff_s)
+    bc_dict, hc_dict = compute_group_centralities(
+        graph, stop_to_group, time_cutoff_s=scenario.time_cutoff_s
+    )
 
-    # 轉為 DataFrame 計算排名
+    # 轉為 DataFrame 計算排名（以 station_group.id 為評估單位）
     records = []
-    for s_id in graph.adj.keys():
-        s_name, l_name = station_info.get(s_id, ("不明", "不明"))
-        records.append({
-            "station_id": s_id,
-            "station_name": s_name,
-            "line_name": l_name,
-            "betweenness_centrality": bc_dict.get(s_id, 0.0),
-            "harmonic_centrality": hc_dict.get(s_id, 0.0),
-        })
+    for gid in sorted(bc_dict.keys()):
+        g_name, l_names = station_info.get(gid, ("不明", "不明"))
+        records.append(
+            {
+                "station_id": gid,
+                "station_name": g_name,
+                "line_name": l_names,
+                "betweenness_centrality": bc_dict.get(gid, 0.0),
+                "harmonic_centrality": hc_dict.get(gid, 0.0),
+            }
+        )
 
     df = pd.DataFrame(records)
-    df["rank_bc"] = df["betweenness_centrality"].rank(ascending=False, method="min").astype(int)
-    df["rank_hc"] = df["harmonic_centrality"].rank(ascending=False, method="min").astype(int)
+    df["rank_bc"] = (
+        df["betweenness_centrality"].rank(ascending=False, method="min").astype(int)
+    )
+    df["rank_hc"] = (
+        df["harmonic_centrality"].rank(ascending=False, method="min").astype(int)
+    )
 
     # 批次寫入 station_centrality_result
-    out_con.execute("DELETE FROM station_centrality_result WHERE scenario_id = ?", (scenario.name,))
+    out_con.execute(
+        "DELETE FROM station_centrality_result WHERE scenario_id = ?", (scenario.name,)
+    )
     insert_rows = [
         (
             scenario.name,
@@ -307,14 +349,17 @@ def run_scenario(
         )
         for row in df.itertuples(index=False)
     ]
-    out_con.executemany("""
+    out_con.executemany(
+        """
         INSERT OR REPLACE INTO station_centrality_result (
             scenario_id, station_id, station_name, line_name,
             betweenness_centrality, harmonic_centrality, rank_bc, rank_hc
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, insert_rows)
+    """,
+        insert_rows,
+    )
     out_con.commit()
-    print(f"[{scenario.name}] 成功儲存 {len(insert_rows)} 筆站點中心性數值至結果資料庫。")
+    print_dim(f"  [{scenario.name}] {len(insert_rows):,} 駅グループを保存")
 
 
 def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list[dict]]:
@@ -344,25 +389,28 @@ def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list
     spearman_matrices: dict[str, pd.DataFrame] = {}
 
     for metric_name, rank_col, label in metrics:
-        pivot_rank = df_all.pivot(index="station_id", columns="scenario_id", values=rank_col)[scenarios]
+        pivot_rank = df_all.pivot(
+            index="station_id", columns="scenario_id", values=rank_col
+        )[scenarios]
         spearman_mat = pivot_rank.corr(method="spearman")
         spearman_matrices[metric_name] = spearman_mat
 
         if "baseline" in scenarios:
-            print("\n==================================================")
-            print(f"=== Spearman Rank Correlation vs. baseline ({label}) ===")
-            print("==================================================")
+            print_report_header(f"Spearman 順位相関 vs. baseline ({label})")
             for s_b in scenarios:
                 if s_b == "baseline":
                     continue
                 rho = spearman_mat.loc["baseline", s_b]
                 corr_rows.append((metric_name, "baseline", s_b, round(float(rho), 6)))
-                print(f"  baseline vs. {s_b:15s}: rho = {rho:.4f}")
+                print(f"  baseline vs. {s_b:14s}: rho = {rho:.4f}")
 
-    out_con.executemany("""
+    out_con.executemany(
+        """
         INSERT INTO correlation_matrix (metric, scenario_a, scenario_b, rho)
         VALUES (?, ?, ?, ?)
-    """, corr_rows)
+    """,
+        corr_rows,
+    )
     out_con.commit()
 
     # Jaccard 相似度 (Top 50)
@@ -371,28 +419,41 @@ def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list
     if "baseline" in scenarios:
         for metric_name, rank_col, label in metrics:
             baseline_top = set(
-                df_all[(df_all["scenario_id"] == "baseline") & (df_all[rank_col] <= top_k)]["station_id"]
+                df_all[
+                    (df_all["scenario_id"] == "baseline") & (df_all[rank_col] <= top_k)
+                ]["station_id"]
             )
-            print(f"\n=== Top-{top_k} Jaccard 類似度 - {label} (與 baseline 對比) ===")
+            print_report_header(f"Top-{top_k} Jaccard 類似度 - {label}")
             for sc in scenarios:
                 if sc == "baseline":
                     continue
                 sc_top = set(
-                    df_all[(df_all["scenario_id"] == sc) & (df_all[rank_col] <= top_k)]["station_id"]
+                    df_all[(df_all["scenario_id"] == sc) & (df_all[rank_col] <= top_k)][
+                        "station_id"
+                    ]
                 )
                 inter = len(baseline_top & sc_top)
                 union = len(baseline_top | sc_top)
                 j_score = inter / union if union > 0 else 1.0
-                print(f"  {sc:15s}: Jaccard = {j_score:.4f} (重合站數: {inter}/{top_k})")
-                jaccard_results.append({
-                    "metric": metric_name,
-                    "scenario": sc,
-                    "jaccard": round(j_score, 4),
-                    "overlap_count": inter,
-                })
+                print(f"  {sc:14s}: Jaccard = {j_score:.4f} ({inter}/{top_k})")
+                jaccard_results.append(
+                    {
+                        "metric": metric_name,
+                        "scenario": sc,
+                        "jaccard": round(j_score, 4),
+                        "overlap_count": inter,
+                    }
+                )
 
     # 最大順位變動車站（baseline vs 關鍵攝動情境）
-    for target_sc in ["trans_300m", "trans_800m", "penalty_90s", "penalty_300s", "stop_15s", "stop_60s"]:
+    for target_sc in [
+        "trans_300m",
+        "trans_800m",
+        "penalty_90s",
+        "penalty_300s",
+        "stop_15s",
+        "stop_60s",
+    ]:
         if "baseline" in scenarios and target_sc in scenarios:
             sub_df = df_all[df_all["scenario_id"].isin(["baseline", target_sc])]
             p_base = sub_df[sub_df["scenario_id"] == "baseline"].set_index("station_id")
@@ -400,26 +461,35 @@ def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list
             common_ids = p_base.index.intersection(p_targ.index)
 
             for metric_name, rank_col, label in metrics:
-                shift_df = pd.DataFrame({
-                    "station_name": p_base.loc[common_ids, "station_name"],
-                    "line_name": p_base.loc[common_ids, "line_name"],
-                    "rank_base": p_base.loc[common_ids, rank_col],
-                    "rank_targ": p_targ.loc[common_ids, rank_col],
-                })
+                shift_df = pd.DataFrame(
+                    {
+                        "station_name": p_base.loc[common_ids, "station_name"],
+                        "line_name": p_base.loc[common_ids, "line_name"],
+                        "rank_base": p_base.loc[common_ids, rank_col],
+                        "rank_targ": p_targ.loc[common_ids, rank_col],
+                    }
+                )
                 shift_df["rank_diff"] = shift_df["rank_base"] - shift_df["rank_targ"]
                 shift_df["abs_diff"] = shift_df["rank_diff"].abs()
-                top_shifts = shift_df.sort_values(by="abs_diff", ascending=False).head(5)
+                top_shifts = shift_df.sort_values(by="abs_diff", ascending=False).head(
+                    3
+                )
 
-                print(f"\n=== 最大順位變動車站 Top 5 - {label} (Baseline vs {target_sc}) ===")
+                print_dim(
+                    f"  最大順位変動 Top 3 ({metric_name.split('_')[0]} / {target_sc}):"
+                )
                 for s_id, row in top_shifts.iterrows():
                     name = str(row["station_name"])
-                    line = str(row["line_name"])
                     r_base = int(row["rank_base"])
                     r_targ = int(row["rank_targ"])
                     diff = int(row["rank_diff"])
-                    print(f"  ID:{s_id:5d} {name:8s} ({line:15s}) Baseline:#{r_base:<5d} -> {target_sc}:#{r_targ:<5d} (變動: {diff:+d})")
+                    print_dim(
+                        f"    {name:10s} #{r_base:<5d} -> #{r_targ:<5d} ({diff:+d})"
+                    )
 
-    return spearman_matrices.get("betweenness_centrality", pd.DataFrame()), jaccard_results
+    return spearman_matrices.get(
+        "betweenness_centrality", pd.DataFrame()
+    ), jaccard_results
 
 
 def run_sensitivity_pipeline(
@@ -447,26 +517,34 @@ def run_sensitivity_pipeline(
         name_set = set(scenario_names)
         selected_scenarios = [sc for sc in all_scenarios if sc.name in name_set]
         if not selected_scenarios:
-            print(f"[ERROR] 指定的情境名稱無效，可用名稱: {[sc.name for sc in all_scenarios]}")
+            print(
+                f"[ERROR] 指定的情境名稱無效，可用名稱: {[sc.name for sc in all_scenarios]}"
+            )
             return 1
 
-    cutoff_label = f"{time_cutoff_s:.0f}秒 ({time_cutoff_s / 60.0:.0f}分)" if time_cutoff_s is not None else "なし（全域）"
-    region_label = region if region else "全体 (all)"
-    print(f"讀取基礎路網: {rail_db}")
-    print(f"輸出目標庫:   {out_db}")
-    print(f"分析區域設定: {region_label}")
-    print(f"時間截斷設定: {cutoff_label}")
+    cutoff_label = (
+        f"{time_cutoff_s:.0f}秒 ({time_cutoff_s / 60.0:.0f}分)"
+        if time_cutoff_s is not None
+        else "なし（全域）"
+    )
+    region_label = region if region else "全国 (all)"
+    print_task_header(
+        f"OAT 感度分析 ({region_label} / {cutoff_label})",
+        f"{rail_db.name} -> {out_db.name}",
+    )
 
     with sqlite3.connect(rail_db) as rail_con, sqlite3.connect(out_db) as out_con:
         ensure_sensitivity_schema(out_con)
         station_info = get_station_info(rail_con, region=region)
 
         for sc in selected_scenarios:
-            run_scenario(sc, rail_con, out_con, station_info, force=force, region=region)
+            run_scenario(
+                sc, rail_con, out_con, station_info, force=force, region=region
+            )
 
         evaluate_and_report(out_con)
 
-    print(f"\n敏感度分析計算完成！獨立資料庫已保存於: {out_db}")
+    print_done(f"感度分析完了: {out_db}")
     return 0
 
 
@@ -479,7 +557,9 @@ def _resolve_regions(region_arg: str | None) -> list[str | None]:
     return [region_arg]
 
 
-def _resolve_modes(cutoff_flag: bool, unbounded_flag: bool, mode_arg: str | None) -> list[str]:
+def _resolve_modes(
+    cutoff_flag: bool, unbounded_flag: bool, mode_arg: str | None
+) -> list[str]:
     """依 CLI 參數解析要執行的截斷模式清單（未指定時同時執行 cutoff 與 unbounded）。"""
     flag_modes: list[str] = []
     if cutoff_flag:
@@ -497,8 +577,12 @@ def _resolve_modes(cutoff_flag: bool, unbounded_flag: bool, mode_arg: str | None
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="執行鐵路網參數敏感度分析並儲存至獨立 SQLite")
-    parser.add_argument("--database", type=Path, default=DEFAULT_RAIL_DB, help="原始路網資料庫路徑")
+    parser = argparse.ArgumentParser(
+        description="執行鐵路網參數敏感度分析並儲存至獨立 SQLite"
+    )
+    parser.add_argument(
+        "--database", type=Path, default=DEFAULT_RAIL_DB, help="原始路網資料庫路徑"
+    )
     parser.add_argument(
         "--cutoff",
         action="store_true",
@@ -533,13 +617,18 @@ def main() -> int:
         default=None,
         help="指定單一輸出資料庫路徑（僅限單一 region × mode 組合時使用）",
     )
-    parser.add_argument("--scenarios", nargs="+", default=None, help="指定執行的情境名稱（預設執行全部7種）")
+    parser.add_argument(
+        "--scenarios",
+        nargs="+",
+        default=None,
+        help="指定執行的情境名稱（預設執行全部7種）",
+    )
     parser.add_argument("--force", action="store_true", help="強制重新計算已存在的情境")
     parser.add_argument(
         "--region",
         choices=("all", "tokyo", "kinki"),
         default=None,
-        help="限定計算區域：all（僅全國）、tokyo（東京圈）、kinki（近畿圈）；未指定時執行三者全組合",
+        help="限定計算區域：all（僅全國）、tokyo（首都圈）、kinki（近畿圈）；未指定時執行三者全組合",
     )
     args = parser.parse_args()
 
@@ -552,15 +641,19 @@ def main() -> int:
     targets = [(region, mode) for region in regions for mode in modes]
 
     if args.output is not None and len(targets) != 1:
-        parser.error("--output 僅能在單一區域與單一截斷模式時指定；多組合請改用 --output-dir")
+        parser.error(
+            "--output 僅能在單一區域與單一截斷模式時指定；多組合請改用 --output-dir"
+        )
 
     output_dir = args.output_dir
     exit_code = 0
     for idx, (region, mode) in enumerate(targets, start=1):
         cutoff_val = None if mode == "unbounded" else args.time_cutoff
-        out_db = args.output or build_sensitivity_db_path(output_dir, region=region, mode=mode)
-        region_label = region or "全國"
-        print(f"\n[{idx}/{len(targets)}] 執行敏感度分析: region={region_label}, mode={mode} -> {out_db}")
+        out_db = args.output or build_sensitivity_db_path(
+            output_dir, region=region, mode=mode
+        )
+        if len(targets) > 1:
+            print_dim(f"\n[{idx}/{len(targets)}] region={region or 'all'}, mode={mode}")
         rc = run_sensitivity_pipeline(
             rail_db_path=args.database,
             out_db_path=out_db,

@@ -53,7 +53,17 @@ def create_schema(connection: sqlite3.Connection) -> None:
             group_code TEXT NOT NULL UNIQUE,
             display_name TEXT NOT NULL,
             station_count INTEGER NOT NULL,
-            passengers INTEGER CHECK(passengers IS NULL OR passengers >= 0)
+            passengers INTEGER CHECK(passengers IS NULL OR passengers >= 0),
+            region TEXT CHECK(region IN ('tokyo', 'kinki')),
+            midpoint_lon REAL,
+            midpoint_lat REAL,
+            surrounding_population REAL CHECK(
+                surrounding_population IS NULL OR surrounding_population >= 0
+            ),
+            betweenness_centrality REAL DEFAULT 0.0,
+            harmonic_centrality REAL DEFAULT 0.0,
+            regional_betweenness_centrality REAL,
+            regional_harmonic_centrality REAL
         );
 
         CREATE TABLE station (
@@ -64,8 +74,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             line_id INTEGER NOT NULL REFERENCES rail_line(id),
             name TEXT NOT NULL,
             geometry_length_m REAL NOT NULL,
-            geometry_status TEXT NOT NULL,
-            region TEXT CHECK(region IN ('tokyo', 'kinki'))
+            geometry_status TEXT NOT NULL
         );
 
         CREATE TABLE station_component (
@@ -177,12 +186,7 @@ def create_schema(connection: sqlite3.Connection) -> None:
             station_anchor_id INTEGER NOT NULL REFERENCES station_anchor(id),
             stop_name TEXT NOT NULL,
             pref_code TEXT NOT NULL,
-            region TEXT CHECK(region IN ('tokyo', 'kinki')),
             cumulative_distance_m REAL NOT NULL CHECK(cumulative_distance_m >= 0),
-            betweenness_centrality REAL DEFAULT 0.0,
-            harmonic_centrality REAL DEFAULT 0.0,
-            regional_betweenness_centrality REAL,
-            regional_harmonic_centrality REAL,
             UNIQUE(operational_line_id, stop_sequence)
         );
 
@@ -218,10 +222,10 @@ def create_schema(connection: sqlite3.Connection) -> None:
         CREATE INDEX idx_connection_component ON station_connection(line_component_id);
         CREATE INDEX idx_station_connection_has_graph_edge_graph
             ON station_connection_has_graph_edge(graph_edge_id);
-        CREATE INDEX idx_station_region ON station(region);
+        CREATE INDEX idx_station_group_region ON station_group(region);
         CREATE INDEX idx_operational_stop_line ON operational_line_stop(operational_line_id);
         CREATE INDEX idx_operational_stop_anchor ON operational_line_stop(station_anchor_id);
-        CREATE INDEX idx_operational_stop_region ON operational_line_stop(region);
+        CREATE INDEX idx_operational_stop_pref ON operational_line_stop(pref_code);
         CREATE INDEX idx_operational_edge_line ON operational_edge(operational_line_id);
         CREATE INDEX idx_operational_edge_stops ON operational_edge(from_stop_id, to_stop_id);
         CREATE INDEX idx_operational_edge_has_ge_edge ON operational_edge_has_graph_edge(operational_edge_id);
@@ -375,6 +379,52 @@ def write_model(connection: sqlite3.Connection, model: dict[str, object]) -> Non
             )
             for row in anchors
         ],
+    )
+    connection.execute(
+        """
+        WITH ranked_anchor AS (
+            SELECT
+                a.node_id,
+                sc.station_id,
+                ROW_NUMBER() OVER (
+                    PARTITION BY sc.station_id
+                    ORDER BY a.is_primary DESC, sc.component_no, a.anchor_no
+                ) AS rank_no
+            FROM station_anchor AS a
+            JOIN station_component AS sc ON sc.id = a.station_component_id
+        ),
+        anchor_coords AS (
+            SELECT
+                s.group_id,
+                ROUND(AVG(n.lon), 8) AS lon,
+                ROUND(AVG(n.lat), 8) AS lat
+            FROM ranked_anchor AS ra
+            JOIN station AS s ON s.id = ra.station_id
+            JOIN network_node AS n ON n.id = ra.node_id
+            WHERE ra.rank_no = 1
+            GROUP BY s.group_id
+        ),
+        fallback_coords AS (
+            SELECT
+                s.group_id,
+                ROUND(AVG(sc.midpoint_lon), 8) AS lon,
+                ROUND(AVG(sc.midpoint_lat), 8) AS lat
+            FROM station AS s
+            JOIN station_component AS sc ON sc.station_id = s.id
+            WHERE sc.midpoint_lon IS NOT NULL AND sc.midpoint_lat IS NOT NULL
+            GROUP BY s.group_id
+        )
+        UPDATE station_group
+        SET
+            midpoint_lon = COALESCE(
+                (SELECT ac.lon FROM anchor_coords AS ac WHERE ac.group_id = station_group.id),
+                (SELECT fc.lon FROM fallback_coords AS fc WHERE fc.group_id = station_group.id)
+            ),
+            midpoint_lat = COALESCE(
+                (SELECT ac.lat FROM anchor_coords AS ac WHERE ac.group_id = station_group.id),
+                (SELECT fc.lat FROM fallback_coords AS fc WHERE fc.group_id = station_group.id)
+            )
+        """
     )
 
     graph_edge_has_atomic_segment_rows = []

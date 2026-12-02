@@ -35,6 +35,14 @@ class StationGroupRecord:
     display_name: str
     station_count: int
     passengers: int | None
+    region: str | None = None
+    midpoint_lon: float | None = None
+    midpoint_lat: float | None = None
+    surrounding_population: float | None = None
+    betweenness_centrality: float = 0.0
+    harmonic_centrality: float = 0.0
+    regional_betweenness_centrality: float | None = None
+    regional_harmonic_centrality: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +55,6 @@ class StationRecord:
     name: str
     geometry_length_m: float
     geometry_status: str
-    region: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,12 +168,7 @@ class OperationalLineStopRecord:
     station_anchor_id: int
     stop_name: str
     pref_code: str
-    region: str | None
     cumulative_distance_m: float
-    betweenness_centrality: float = 0.0
-    harmonic_centrality: float = 0.0
-    regional_betweenness_centrality: float | None = None
-    regional_harmonic_centrality: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,6 +10,16 @@ from typing import Any
 
 from rail_data.paths import PROJECT_ROOT
 from rail_data.schema import REQUIRED_TABLES, SCHEMA_VERSION
+from shared.console import (
+    print_dim,
+    print_done,
+    print_error,
+    print_ok,
+    print_section,
+    print_task_header,
+    print_warn,
+)
+from shared.params import classify_pref_region
 
 
 @dataclass
@@ -55,6 +65,11 @@ def parse_args() -> argparse.Namespace:
         "--open",
         action="store_true",
         help="出力後に既定のブラウザで開く",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="全検査項目と警告の詳細メタデータを個別表示する",
     )
     return parser.parse_args()
 
@@ -413,24 +428,35 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
     op_edge_count = connection.execute(
         "SELECT COUNT(*) FROM operational_edge"
     ).fetchone()[0]
-    region_stop_counts = dict(
+    region_group_counts = dict(
         connection.execute(
-            "SELECT region, COUNT(*) FROM operational_line_stop WHERE region IS NOT NULL GROUP BY region"
+            "SELECT region, COUNT(*) FROM station_group WHERE region IS NOT NULL GROUP BY region"
         ).fetchall()
     )
-    region_line_counts = dict(
-        connection.execute(
-            "SELECT region, COUNT(DISTINCT operational_line_id) FROM operational_line_stop WHERE region IS NOT NULL GROUP BY region"
-        ).fetchall()
-    )
+    region_line_stop_counts: dict[str, dict[int, int]] = {"tokyo": {}, "kinki": {}}
+    for op_line_id, pref_code in connection.execute(
+        "SELECT operational_line_id, pref_code FROM operational_line_stop"
+    ):
+        reg = classify_pref_region(pref_code)
+        if reg in region_line_stop_counts:
+            olid = int(op_line_id)
+            region_line_stop_counts[reg][olid] = (
+                region_line_stop_counts[reg].get(olid, 0) + 1
+            )
+    region_line_counts: dict[str, set[int]] = {
+        reg: {olid for olid, cnt in counts.items() if cnt >= 2}
+        for reg, counts in region_line_stop_counts.items()
+    }
     results.append(
         CheckResult(
-            "ERROR" if (op_line_count == 0 or op_stop_count == 0 or op_edge_count == 0) else "OK",
+            "ERROR"
+            if (op_line_count == 0 or op_stop_count == 0 or op_edge_count == 0)
+            else "OK",
             (
                 f"運営路線ネットワーク確認完了: {op_line_count} 路線 / "
                 f"{op_stop_count} 停車駅 / {op_edge_count} 接続 "
-                f"(地域別停車駅 東京圏={region_stop_counts.get('tokyo', 0)}駅/{region_line_counts.get('tokyo', 0)}路線, "
-                f"近畿圏={region_stop_counts.get('kinki', 0)}駅/{region_line_counts.get('kinki', 0)}路線)"
+                f"(地域別駅グループ 首都圏={region_group_counts.get('tokyo', 0)}組/{len(region_line_counts['tokyo'])}路線, "
+                f"近畿圏={region_group_counts.get('kinki', 0)}組/{len(region_line_counts['kinki'])}路線)"
             ),
         )
     )
@@ -553,16 +579,25 @@ def load_visual_data(
 
     stops_by_line: dict[int, dict[int, str | None]] = defaultdict(dict)
     stop_region: dict[int, str | None] = {}
-    regions_by_op_line: dict[int, set[str]] = defaultdict(set)
-    for stop_id, op_line_id, reg in connection.execute(
-        "SELECT id, operational_line_id, region FROM operational_line_stop"
+    region_stop_counts_by_op_line: dict[int, dict[str, int]] = defaultdict(
+        lambda: {"tokyo": 0, "kinki": 0}
+    )
+    for stop_id, op_line_id, pref_code in connection.execute(
+        "SELECT id, operational_line_id, pref_code FROM operational_line_stop"
     ):
         sid = int(stop_id)
         olid = int(op_line_id)
+        reg = classify_pref_region(pref_code)
         stops_by_line[olid][sid] = reg
         stop_region[sid] = reg
         if reg in ("tokyo", "kinki"):
-            regions_by_op_line[olid].add(str(reg))
+            region_stop_counts_by_op_line[olid][reg] += 1
+
+    regions_by_op_line: dict[int, set[str]] = defaultdict(set)
+    for olid, reg_counts in region_stop_counts_by_op_line.items():
+        for reg, count in reg_counts.items():
+            if count >= 2:
+                regions_by_op_line[olid].add(reg)
 
     op_lines = [
         {
@@ -587,7 +622,9 @@ def load_visual_data(
         )
     ]
 
-    pair_ges_by_line: dict[int, dict[tuple[int, int], set[int]]] = defaultdict(lambda: defaultdict(set))
+    pair_ges_by_line: dict[int, dict[tuple[int, int], set[int]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
     for olid, u, v, ge_id in connection.execute(
         """
         SELECT oe.operational_line_id, oe.from_stop_id, oe.to_stop_id, h.graph_edge_id
@@ -736,11 +773,7 @@ def load_visual_data(
         op_line_id,
         stop_id,
         stop_name,
-        stop_region,
-        stop_bc,
-        stop_hc,
-        stop_rbc,
-        stop_rhc,
+        pref_code,
     ) in connection.execute(
         """
         SELECT
@@ -749,11 +782,7 @@ def load_visual_data(
             ols.operational_line_id,
             ols.id,
             ols.stop_name,
-            ols.region,
-            COALESCE(ols.betweenness_centrality, 0.0),
-            COALESCE(ols.harmonic_centrality, 0.0),
-            ols.regional_betweenness_centrality,
-            ols.regional_harmonic_centrality
+            ols.pref_code
         FROM operational_line_stop AS ols
         JOIN station_anchor AS a ON a.id = ols.station_anchor_id
         JOIN station_component AS sc ON sc.id = a.station_component_id
@@ -762,22 +791,48 @@ def load_visual_data(
         """
     ):
         station_int = int(st_id)
+        group_int = int(grp_id)
         op_line_int = int(op_line_id)
         op_lines_by_station_id.setdefault(station_int, set()).add(op_line_int)
-        op_lines_by_group_id.setdefault(int(grp_id), set()).add(op_line_int)
+        op_lines_by_group_id.setdefault(group_int, set()).add(op_line_int)
         op_stops_by_station_id.setdefault(station_int, []).append(
             {
                 "stop_id": int(stop_id),
                 "op_line_id": op_line_int,
                 "stop_name": stop_name,
-                "region": stop_region,
-                "betweenness": round(float(stop_bc), 6),
-                "harmonic": round(float(stop_hc), 6),
-                "regional_betweenness": None if stop_rbc is None else round(float(stop_rbc), 6),
-                "regional_harmonic": None if stop_rhc is None else round(float(stop_rhc), 6),
+                "region": classify_pref_region(pref_code),
             }
         )
 
+    group_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(station_group)")
+    }
+    group_region_expr = "g.region" if "region" in group_columns else "NULL"
+    midpoint_lon_expr = "g.midpoint_lon" if "midpoint_lon" in group_columns else "NULL"
+    midpoint_lat_expr = "g.midpoint_lat" if "midpoint_lat" in group_columns else "NULL"
+    surrounding_pop_expr = (
+        "g.surrounding_population"
+        if "surrounding_population" in group_columns
+        else "NULL"
+    )
+    grp_bc_expr = (
+        "g.betweenness_centrality"
+        if "betweenness_centrality" in group_columns
+        else "NULL"
+    )
+    grp_hc_expr = (
+        "g.harmonic_centrality" if "harmonic_centrality" in group_columns else "NULL"
+    )
+    grp_rbc_expr = (
+        "g.regional_betweenness_centrality"
+        if "regional_betweenness_centrality" in group_columns
+        else "NULL"
+    )
+    grp_rhc_expr = (
+        "g.regional_harmonic_centrality"
+        if "regional_harmonic_centrality" in group_columns
+        else "NULL"
+    )
     station_where, station_parameters = sql_filter(line_ids, "s")
     stations = [
         {
@@ -792,13 +847,26 @@ def load_visual_data(
             "group_code": row[8],
             "group_name": row[9],
             "passengers": row[10],
-            "line": row[11],
-            "line_name": row[12],
-            "topology": row[13],
-            "region": row[14],
+            "region": row[11],
+            "group_midpoint_lon": None if row[12] is None else round(float(row[12]), 8),
+            "group_midpoint_lat": None if row[13] is None else round(float(row[13]), 8),
+            "surrounding_population": None
+            if row[14] is None
+            else round(float(row[14]), 1),
+            "group_betweenness": None if row[15] is None else round(float(row[15]), 6),
+            "group_harmonic": None if row[16] is None else round(float(row[16]), 6),
+            "group_regional_betweenness": None
+            if row[17] is None
+            else round(float(row[17]), 6),
+            "group_regional_harmonic": None
+            if row[18] is None
+            else round(float(row[18]), 6),
+            "line": row[19],
+            "line_name": row[20],
+            "topology": row[21],
         }
         for row in connection.execute(
-            """
+            f"""
             WITH ranked_anchor AS (
                 SELECT
                     a.node_id,
@@ -814,8 +882,12 @@ def load_visual_data(
                 ra.node_id, n.lon, n.lat,
                 s.id, s.source_id, s.station_code, s.name,
                 g.id, g.group_code, g.display_name, g.passengers,
-                s.line_id, l.name, n.topology_type,
-                s.region
+                {group_region_expr},
+                {midpoint_lon_expr}, {midpoint_lat_expr},
+                {surrounding_pop_expr},
+                {grp_bc_expr}, {grp_hc_expr},
+                {grp_rbc_expr}, {grp_rhc_expr},
+                s.line_id, l.name, n.topology_type
             FROM ranked_anchor AS ra
             JOIN station AS s ON s.id = ra.station_id
             JOIN station_group AS g ON g.id = s.group_id
@@ -829,11 +901,14 @@ def load_visual_data(
         )
     ]
     for station in stations:
+        sid = int(station["station"])
+        gid = int(station["group"])
         inc_edges = sorted(edge_ids_by_node.get(station["node"], ()))
         station["graph_edges"] = inc_edges
-        station["op_stops"] = op_stops_by_station_id.get(station["station"], [])
-        direct_op = set(op_lines_by_station_id.get(station["station"], set()))
-        group_op = op_lines_by_group_id.get(station["group"], set())
+        direct_stops = op_stops_by_station_id.get(sid, [])
+        station["op_stops"] = direct_stops
+        direct_op = set(op_lines_by_station_id.get(sid, set()))
+        group_op = op_lines_by_group_id.get(gid, set())
         for eid in inc_edges:
             for olid in op_lines_by_edge.get(eid, ()):
                 if olid in group_op:
@@ -1099,12 +1174,19 @@ canvas.dragging { cursor: grabbing; }
   display: grid;
   justify-items: end;
   gap: 8px;
+  z-index: 20;
 }
-.region-bar {
+.top-center-bars {
   position: absolute;
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  z-index: 20;
+}
+.region-bar {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1113,7 +1195,6 @@ canvas.dragging { cursor: grabbing; }
   border: 1px solid var(--border);
   border-radius: 10px;
   backdrop-filter: blur(8px);
-  z-index: 20;
 }
 .region-tab {
   border: none;
@@ -1139,24 +1220,57 @@ canvas.dragging { cursor: grabbing; }
   outline: 2px solid var(--selected);
   outline-offset: 2px;
 }
-.route-mode-control {
-  display: flex;
+.mode-slider {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
   align-items: center;
-  gap: 11px;
-  max-width: min(290px, calc(100vw - 24px));
-  padding: 9px 11px;
+  padding: 4px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 999px;
   backdrop-filter: blur(8px);
-  cursor: pointer;
 }
-.route-mode-control:hover { border-color: color-mix(in srgb, var(--foreground) 42%, transparent); }
-.route-mode-control:has(input:focus-visible) { outline: 2px solid var(--selected); outline-offset: 2px; }
-.route-mode-copy { display: grid; flex: 1; }
-.route-mode-copy strong { font-weight: 600; }
-.route-mode-copy small { color: var(--muted); }
-.route-mode-control input { width: 19px; height: 19px; margin: 0; accent-color: var(--selected); cursor: pointer; }
+.mode-slider-thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  border-radius: 999px;
+  background: var(--selected);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+.mode-slider[data-mode="route"] .mode-slider-thumb {
+  transform: translateX(100%);
+}
+.mode-option {
+  position: relative;
+  z-index: 1;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 14px;
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  text-align: center;
+  cursor: pointer;
+  transition: color 0.18s ease;
+}
+.mode-option:hover:not(.active) {
+  color: var(--foreground);
+}
+.mode-option.active {
+  color: #11171d;
+}
+.mode-option:focus-visible {
+  outline: 2px solid var(--selected);
+  outline-offset: 2px;
+}
 .reset {
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -1164,17 +1278,23 @@ canvas.dragging { cursor: grabbing; }
   color: var(--foreground);
   padding: 7px 10px;
   font: inherit;
+  backdrop-filter: blur(8px);
   cursor: pointer;
 }
 .reset:focus-visible { outline: 2px solid var(--selected); outline-offset: 2px; }
 @media (max-width: 780px) {
-  .region-bar { top: auto; bottom: 58px; }
+  .top-center-bars {
+    top: auto;
+    bottom: 58px;
+    max-width: calc(100% - 24px);
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+  }
 }
 @media (max-width: 520px) {
-  .hud { right: 12px; top: 160px; max-width: none; }
-  .top-controls { left: 12px; justify-items: stretch; }
-  .route-mode-control { max-width: none; }
-  .reset { justify-self: end; }
+  .hud { right: 12px; top: 56px; max-width: none; }
+  .top-controls { left: 12px; justify-items: end; }
   .detail { left: 12px; bottom: 12px; max-width: none; }
   .detail.route-detail { width: auto; max-height: 50vh; }
 }
@@ -1208,20 +1328,20 @@ canvas.dragging { cursor: grabbing; }
     <span><i class="dot line-dot"></i>接続</span>
   </div>
 </section>
-<nav class="region-bar" id="region-bar" role="tablist" aria-label="表示地域選択">
-  <button type="button" class="region-tab" data-region="legacy" role="tab" aria-selected="false">旧版全体</button>
-  <button type="button" class="region-tab active" data-region="all" role="tab" aria-selected="true">全体</button>
-  <button type="button" class="region-tab" data-region="tokyo" role="tab" aria-selected="false">東京圏</button>
-  <button type="button" class="region-tab" data-region="kinki" role="tab" aria-selected="false">近畿圏</button>
-</nav>
+<div class="top-center-bars">
+  <nav class="region-bar" id="region-bar" role="tablist" aria-label="表示地域選択">
+    <button type="button" class="region-tab" data-region="legacy" role="tab" aria-selected="false">旧版全体</button>
+    <button type="button" class="region-tab active" data-region="all" role="tab" aria-selected="true">全体</button>
+    <button type="button" class="region-tab" data-region="tokyo" role="tab" aria-selected="false">首都圏</button>
+    <button type="button" class="region-tab" data-region="kinki" role="tab" aria-selected="false">近畿圏</button>
+  </nav>
+  <div class="mode-slider" id="mode-slider" role="radiogroup" aria-label="表示モード選択" data-mode="station">
+    <span class="mode-slider-thumb" aria-hidden="true"></span>
+    <button type="button" class="mode-option active" data-mode="station" role="radio" aria-checked="true">駅・接続モード</button>
+    <button type="button" class="mode-option" data-mode="route" role="radio" aria-checked="false">路線モード</button>
+  </div>
+</div>
 <div class="top-controls">
-  <label class="route-mode-control" for="route-mode">
-    <span class="route-mode-copy">
-      <strong>路線モードを開きますか？</strong>
-      <small id="route-mode-hint">命中した運営路線（ekidata）全体を色分け表示</small>
-    </span>
-    <input id="route-mode" type="checkbox">
-  </label>
   <button class="reset" id="reset" type="button">全体を表示</button>
 </div>
 <aside class="detail" id="detail" aria-live="polite">ノードまたは接続にカーソルを合わせるか、クリックすると詳細を表示します。</aside>
@@ -1236,8 +1356,8 @@ canvas.dragging { cursor: grabbing; }
   const detail = document.getElementById("detail");
   const counts = document.getElementById("counts");
   const resetButton = document.getElementById("reset");
-  const routeModeToggle = document.getElementById("route-mode");
-  const routeModeHint = document.getElementById("route-mode-hint");
+  const modeSlider = document.getElementById("mode-slider");
+  const modeOptions = Array.from(modeSlider.querySelectorAll(".mode-option"));
   const regionBar = document.getElementById("region-bar");
   const regionTabs = Array.from(regionBar.querySelectorAll(".region-tab"));
   const styles = () => getComputedStyle(document.documentElement);
@@ -1293,6 +1413,10 @@ canvas.dragging { cursor: grabbing; }
   });
   data.stations.forEach(station => {
     station.world = project(station.lon, station.lat);
+    station.groupMidpointWorld = (
+      station.group_midpoint_lon !== null && station.group_midpoint_lon !== undefined
+      && station.group_midpoint_lat !== null && station.group_midpoint_lat !== undefined
+    ) ? project(station.group_midpoint_lon, station.group_midpoint_lat) : null;
   });
   data.junctions = data.junctions.filter(junction => !stationNodes.has(junction.node));
   data.junctions.forEach(junction => { junction.world = project(junction.lon, junction.lat); });
@@ -1303,7 +1427,7 @@ canvas.dragging { cursor: grabbing; }
 
   function regionLabel(region) {
     if (region === "legacy") return "旧版全体（N02）";
-    if (region === "tokyo") return "東京圏";
+    if (region === "tokyo") return "首都圈";
     if (region === "kinki") return "近畿圏";
     if (region === "all") return "全体";
     return "その他";
@@ -1324,11 +1448,6 @@ canvas.dragging { cursor: grabbing; }
     }
 
     const legacy = isLegacyMode(region);
-    if (routeModeHint) {
-      routeModeHint.textContent = legacy
-        ? "命中したN02路線（rail_line）全体を色分け表示"
-        : "命中した運営路線（ekidata）全体を色分け表示";
-    }
 
     if (region === "all" || legacy) {
       activeEdges = data.edges;
@@ -1667,6 +1786,24 @@ canvas.dragging { cursor: grabbing; }
         ctx.stroke();
       }
     }
+    syncMidpointBlink();
+    const activeGroupStation = activeStationGroupStation();
+    if (activeGroupStation && activeGroupStation.groupMidpointWorld) {
+      const [mx, my] = screen(activeGroupStation.groupMidpointWorld);
+      if (mx >= -9 && mx <= width + 9 && my >= -9 && my <= height + 9) {
+        const blinkAlpha = 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(performance.now() / 180));
+        ctx.save();
+        ctx.globalAlpha = blinkAlpha;
+        ctx.beginPath();
+        ctx.arc(mx, my, 3.1, 0, tau);
+        ctx.fillStyle = "#f59e0b";
+        ctx.fill();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
   }
 
   function drawLabels(css) {
@@ -1761,11 +1898,16 @@ canvas.dragging { cursor: grabbing; }
     return featureContains(selected, type, id) || featureContains(hovered, type, id);
   }
 
-  function activeStationGroup() {
+  function activeStationGroupStation() {
     if (routeMode) return null;
-    if (hovered && hovered.type === "station") return hovered.item.group;
-    if (selected && selected.type === "station") return selected.item.group;
+    if (hovered && hovered.type === "station") return hovered.item;
+    if (selected && selected.type === "station") return selected.item;
     return null;
+  }
+
+  function activeStationGroup() {
+    const st = activeStationGroupStation();
+    return st ? st.group : null;
   }
 
   function routeNodeScale() {
@@ -1971,31 +2113,41 @@ canvas.dragging { cursor: grabbing; }
     return edges.length ? edges.map(edge => `#${edge.id}`).join("、") : "なし";
   }
 
-  function formatStopCentralityEntries(stop) {
+  function formatGroupCentralityLines(station) {
     if (currentRegion === "tokyo" || currentRegion === "kinki") {
       const label = regionLabel(currentRegion);
       if (
-        stop.region === currentRegion
-        && stop.regional_betweenness !== null
-        && stop.regional_betweenness !== undefined
+        station.region === currentRegion
+        && station.group_regional_betweenness !== null
+        && station.group_regional_betweenness !== undefined
       ) {
         return [
-          `媒介中心性（${label}）：${Number(stop.regional_betweenness).toExponential(4)}`,
-          `調和中心性（${label}）：${Number(stop.regional_harmonic).toExponential(4)}`,
+          `駅グループ媒介中心性（${label}）：${Number(station.group_regional_betweenness).toExponential(4)}`,
+          `駅グループ調和中心性（${label}）：${Number(station.group_regional_harmonic).toExponential(4)}`,
         ];
       }
+      return [];
+    }
+    if (station.group_betweenness !== null && station.group_betweenness !== undefined) {
       return [
-        `媒介中心性（${label}）：圏外（NULL）`,
-        `調和中心性（${label}）：圏外（NULL）`,
+        `駅グループ媒介中心性（全国）：${Number(station.group_betweenness).toExponential(4)}`,
+        `駅グループ調和中心性（全国）：${Number(station.group_harmonic || 0).toExponential(4)}`,
       ];
     }
-    return [
-      `媒介中心性（Betweenness）：${Number(stop.betweenness || 0).toExponential(4)}`,
-      `調和中心性（Harmonic）：${Number(stop.harmonic || 0).toExponential(4)}`,
-    ];
+    return [];
   }
 
-  function formatStopCentralityLines(station) {
+  function formatGroupMidpointLine(station) {
+    if (
+      station.group_midpoint_lat !== null && station.group_midpoint_lat !== undefined
+      && station.group_midpoint_lon !== null && station.group_midpoint_lon !== undefined
+    ) {
+      return `駅グループ中点（点滅表示）：北緯 ${station.group_midpoint_lat.toFixed(6)}°・東経 ${station.group_midpoint_lon.toFixed(6)}°`;
+    }
+    return null;
+  }
+
+  function formatOpLineListLines(station) {
     const stops = station.op_stops || [];
     if (!stops.length) {
       const members = stationsByGroup.get(station.group) || [station];
@@ -2004,20 +2156,15 @@ canvas.dragging { cursor: grabbing; }
         0
       );
       if (otherStopCount > 0) {
-        return [`運営路線と中心性：該当アンカーに直接対応なし（同グループ他駅に ${otherStopCount} 件）`];
+        return [`運営路線：該当アンカーに直接対応なし（同グループ他駅に ${otherStopCount} 件）`];
       }
-      return ["運営路線と中心性：なし（運営停車駅なし）"];
+      return ["運営路線：なし（運営停車駅なし）"];
     }
-    const lines = ["運営路線と中心性："];
-    for (const stop of stops) {
+    const opNames = stops.map(stop => {
       const op = opLineById.get(stop.op_line_id);
-      const opName = op ? op.name : `運営路線#${stop.op_line_id}`;
-      lines.push(`・${opName}`);
-      for (const metricLine of formatStopCentralityEntries(stop)) {
-        lines.push(` - ${metricLine}`);
-      }
-    }
-    return lines;
+      return op ? op.name : `運営路線#${stop.op_line_id}`;
+    });
+    return [`運営路線：${[...new Set(opNames)].join("、")}`];
   }
 
   function updateRouteDetail(feature) {
@@ -2108,14 +2255,9 @@ canvas.dragging { cursor: grabbing; }
         ? match.stations.flatMap(st => (st.op_stops || []).filter(stop => stop.op_line_id === opLineId))
         : [];
       const stopRow = feature.type === "station"
-        ? `<dt>停車駅中心性</dt><dd>${
+        ? `<dt>対応停車駅</dt><dd>${
             hitStops.length
-              ? hitStops.map(stop => {
-                  const metricLines = formatStopCentralityEntries(stop).map(escapeHtml).join("<br>");
-                  return hitStops.length > 1
-                    ? `#${stop.stop_id} ${escapeHtml(stop.stop_name)}<br>${metricLines}`
-                    : metricLines;
-                }).join("<br>")
+              ? hitStops.map(stop => `#${stop.stop_id} ${escapeHtml(stop.stop_name)}`).join("、")
               : "直接対応する運営停車駅なし"
           }</dd>`
         : "";
@@ -2164,13 +2306,23 @@ canvas.dragging { cursor: grabbing; }
       const passengers = station.passengers === null
         ? "欠測（完全な組合計を確定できません）"
         : `${station.passengers.toLocaleString("ja-JP")} 人/日`;
+      const surroundingPopLine = (
+        station.surrounding_population !== null
+        && station.surrounding_population !== undefined
+      )
+        ? [`周辺人口（距離減衰）：${Math.round(station.surrounding_population).toLocaleString("ja-JP")} 人`]
+        : [];
+      const midpointLine = formatGroupMidpointLine(station);
       const detailLines = [
         `${station.group_name}（グループ #${station.group}）`,
         `グループコード：${station.group_code}`,
         `2024年1日あたり乗降客数：${passengers}`,
+        ...surroundingPopLine,
+        ...(midpointLine ? [midpointLine] : []),
+        ...(legacy ? [] : formatGroupCentralityLines(station)),
         `同グループの表示駅：${members.length}件`,
         legacy ? `路線：${routes}` : `N02路線：${routes}`,
-        ...(legacy ? [] : formatStopCentralityLines(station)),
+        ...(legacy ? [] : formatOpLineListLines(station)),
         `対象駅：${station.line_name}・${station.station_name}${suffix}`,
         `出典ID：${station.source_id}`,
       ];
@@ -2342,12 +2494,35 @@ canvas.dragging { cursor: grabbing; }
       requestDraw();
     }
   });
-  routeModeToggle.addEventListener("change", () => {
-    routeMode = routeModeToggle.checked;
+  function setRouteMode(nextRouteMode) {
+    const enabled = Boolean(nextRouteMode);
+    if (enabled === routeMode) return;
+    routeMode = enabled;
+    const mode = routeMode ? "route" : "station";
+    modeSlider.dataset.mode = mode;
+    for (const option of modeOptions) {
+      const isSelected = option.dataset.mode === mode;
+      option.classList.toggle("active", isSelected);
+      option.setAttribute("aria-checked", isSelected ? "true" : "false");
+    }
     hovered = null;
     selected = null;
     updateDetail();
     requestDraw();
+  }
+  modeSlider.addEventListener("click", event => {
+    const btn = event.target.closest(".mode-option");
+    if (!btn) return;
+    setRouteMode(btn.dataset.mode === "route");
+  });
+  modeSlider.addEventListener("keydown", event => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      const nextRoute = event.key === "ArrowRight";
+      setRouteMode(nextRoute);
+      const target = modeOptions.find(opt => opt.dataset.mode === (nextRoute ? "route" : "station"));
+      if (target) target.focus();
+    }
   });
   regionBar.addEventListener("click", event => {
     const btn = event.target.closest(".region-tab");
@@ -2493,6 +2668,21 @@ canvas.dragging { cursor: grabbing; }
     return { cost_s: dist.get(toId), steps };
   }
 
+  let midpointBlinkTimer = null;
+
+  function syncMidpointBlink() {
+    const st = activeStationGroupStation();
+    const shouldBlink = Boolean(st && st.groupMidpointWorld);
+    if (shouldBlink) {
+      if (!midpointBlinkTimer) {
+        midpointBlinkTimer = setInterval(requestDraw, 120);
+      }
+    } else if (midpointBlinkTimer) {
+      clearInterval(midpointBlinkTimer);
+      midpointBlinkTimer = null;
+    }
+  }
+
   function resetLockedMode() {
     lockedStation1 = null;
     lockedStation2 = null;
@@ -2518,11 +2708,8 @@ canvas.dragging { cursor: grabbing; }
     if (lockedStation1 && !lockedStation2) {
       const stopLinesHtml = isLegacyMode()
         ? ""
-        : formatStopCentralityLines(lockedStation1)
-            .map(line => {
-              const pad = line.startsWith(" - ") ? " padding-left: 10px;" : "";
-              return `<div class="muted" style="font-size:12px; margin-top:2px;${pad}">${escapeHtml(line.trimStart())}</div>`;
-            })
+        : [...formatGroupCentralityLines(lockedStation1), ...formatOpLineListLines(lockedStation1)]
+            .map(line => `<div class="muted" style="font-size:12px; margin-top:2px;">${escapeHtml(line)}</div>`)
             .join("");
       lockedCard.style.borderColor = '#10b981';
       lockedCard.innerHTML = `
@@ -2725,33 +2912,58 @@ def default_output_path(database: Path) -> Path:
 def main() -> None:
     args = parse_args()
     database = args.database.expanduser().resolve()
+    mode_label = "検証のみ" if args.check_only else "検証・HTML可視化生成"
+    print_task_header(
+        f"鉄道ネットワーク検証・可視化 (visualizers.network_db)",
+        f"{database.name} / {mode_label}",
+    )
     if not database.is_file():
         raise FileNotFoundError(f"找不到 SQLite: {database}")
 
     with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        print_section("1. データベース整合性検査")
         checks = validate_database(connection)
-        for result in checks:
-            print(f"[{result.level}] {result.message}")
-            for detail in result.details:
-                print(f"       - {detail}")
-        has_error = any(result.level == "ERROR" for result in checks)
-        has_warning = any(result.level == "WARN" for result in checks)
+        ok_checks = [r for r in checks if r.level == "OK"]
+        warn_checks = [r for r in checks if r.level == "WARN"]
+        error_checks = [r for r in checks if r.level == "ERROR"]
+        if args.verbose:
+            for result in checks:
+                if result.level == "OK":
+                    print_ok(result.message)
+                elif result.level == "WARN":
+                    print_warn(result.message)
+                else:
+                    print_error(result.message)
+                for detail in result.details:
+                    print_dim(f"       - {detail}")
+        else:
+            print_ok(f"整合性検査 {len(ok_checks)} 項目合格")
+            for result in ok_checks[-2:]:
+                print_dim(f"  {result.message}")
+            for result in warn_checks:
+                print_warn(result.message)
+                for detail in result.details:
+                    print_dim(f"  - {detail}")
+            for result in error_checks:
+                print_error(result.message)
+                for detail in result.details:
+                    print_dim(f"  - {detail}")
+        has_error = bool(error_checks)
+        has_warning = bool(warn_checks)
         if has_error or (args.strict and has_warning):
             raise SystemExit(1)
         if args.check_only:
             return
+        print_section("2. HTML 可視化ファイル出力")
         data = load_visual_data(connection, args.line_id)
 
     output = (args.output or default_output_path(database)).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_html(data), encoding="utf-8")
-    print(f"HTML 作成完了: {output}")
-    print(
-        "  "
-        f"{data['counts']['lines']:,} 路線 / "
-        f"{data['counts']['stations']:,} 駅 / "
-        f"{data['counts']['junctions']:,} 分岐 / "
-        f"{data['counts']['edges']:,} 接続"
+    print_done(
+        f"HTML 作成完了: {output} "
+        f"({data['counts']['lines']:,} 路線 / {data['counts']['stations']:,} 駅 / "
+        f"{data['counts']['junctions']:,} 分岐 / {data['counts']['edges']:,} 接続)"
     )
     if args.open:
         webbrowser.open(output.as_uri())

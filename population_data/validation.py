@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 
 from rail_data.paths import POPULATION_DB_PATH, POPULATION_RAW_ROOT
+from shared.console import print_error, print_ok, print_task_header
 
 from .mesh import fifth_mesh_bounds
 from .schema import connect_database
@@ -70,9 +71,9 @@ def validate_database_against_raw(database: Path, raw_root: Path) -> None:
     finally:
         connection.close()
 
-    print("[OK] 2020年250m人口メッシュ 逆引き検証")
-    print(f"  raw/DB rows: {raw_count:,}")
-    print(f"  population total: {raw_sum:,}")
+    print_ok(
+        f"2020年250m人口メッシュ 逆引き検証: {raw_count:,} メッシュ / 総人口 {raw_sum:,} 人"
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,10 +87,11 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    print_task_header("人口メッシュ 逆引き検証 (population_data.validation)")
     try:
         validate_database_against_raw(args.database, args.input)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        print(f"[ERROR] {exc}")
+        print_error(str(exc))
         return 1
     return 0
 

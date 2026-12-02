@@ -12,15 +12,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from rail_data.paths import PROJECT_ROOT
-from shared.params import DEFAULT_PARAMS
+from shared.params import DEFAULT_PARAMS, REGION_PREF_CODES, classify_pref_region
 
 EKIDATA_DIR = PROJECT_ROOT / "raw_data" / "駅データ.jp"
 LINE_CSV = EKIDATA_DIR / "line20260618free.csv"
 STATION_CSV = EKIDATA_DIR / "station20260713free.csv"
 JOIN_CSV = EKIDATA_DIR / "join20260618.csv"
 
-TOKYO_PREFS = frozenset({"11", "12", "13", "14"})
-KINKI_PREFS = frozenset({"26", "27", "28", "29"})
+TOKYO_PREFS = frozenset(REGION_PREF_CODES["tokyo"])
+KINKI_PREFS = frozenset(REGION_PREF_CODES["kinki"])
 
 # Paid limited-express-only overlay lines in ekidata to exclude from regular operational graph
 EXCLUDED_LINE_CODES = frozenset({"11328"})  # JR成田エクスプレス
@@ -176,15 +176,6 @@ def fast_distance_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float
     return math.hypot(dx, dy)
 
 
-def classify_pref_region(pref_code: str) -> str | None:
-    normalized = pref_code.strip().zfill(2) if pref_code and pref_code.strip() else ""
-    if normalized in TOKYO_PREFS:
-        return "tokyo"
-    if normalized in KINKI_PREFS:
-        return "kinki"
-    return None
-
-
 def infer_operator_name(line_name: str, matched_ops: Counter[str]) -> str:
     if matched_ops:
         return matched_ops.most_common(1)[0][0]
@@ -202,10 +193,10 @@ def build_and_write_operational_network(
     """
     Construct and populate:
       - operational_line
-      - operational_line_stop (including native ekidata pref_code and region)
+      - operational_line_stop (including native ekidata pref_code)
       - operational_edge
       - operational_edge_has_graph_edge
-      - station.region
+      - station_group.region (derived from pref_code)
     """
     if not (LINE_CSV.is_file() and STATION_CSV.is_file() and JOIN_CSV.is_file()):
         raise FileNotFoundError(
@@ -845,7 +836,6 @@ def build_and_write_operational_network(
             else:
                 chosen_aid = select_best_anchor(gid, op_sig, preferred_op)
             pref_code = (r.get("pref_cd") or "").strip().zfill(2)
-            stop_region = classify_pref_region(pref_code)
             op_stops_rows.append(
                 (
                     int(scd),
@@ -854,12 +844,7 @@ def build_and_write_operational_network(
                     chosen_aid,
                     r["station_name"],
                     pref_code,
-                    stop_region,
                     round(cum_dist, 3),
-                    0.0,
-                    0.0,
-                    None,
-                    None,
                 )
             )
 
@@ -883,7 +868,7 @@ def build_and_write_operational_network(
         op_lines_rows,
     )
     connection.executemany(
-        "INSERT INTO operational_line_stop VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO operational_line_stop VALUES (?, ?, ?, ?, ?, ?, ?)",
         op_stops_rows,
     )
     connection.executemany(
@@ -895,32 +880,25 @@ def build_and_write_operational_network(
         op_edge_ge_rows,
     )
 
+    tokyo_in = ", ".join(f"'{code}'" for code in REGION_PREF_CODES["tokyo"])
+    kinki_in = ", ".join(f"'{code}'" for code in REGION_PREF_CODES["kinki"])
     connection.execute(
-        """
-        UPDATE station
-        SET region = CASE
-            WHEN EXISTS (
-                SELECT 1
-                FROM station_component AS sc
-                JOIN station_anchor AS a ON a.station_component_id = sc.id
-                JOIN operational_line_stop AS ols ON ols.station_anchor_id = a.id
-                WHERE sc.station_id = station.id
-            ) THEN (
-                SELECT MIN(ols.region)
-                FROM station_component AS sc
-                JOIN station_anchor AS a ON a.station_component_id = sc.id
-                JOIN operational_line_stop AS ols ON ols.station_anchor_id = a.id
-                WHERE sc.station_id = station.id AND ols.region IS NOT NULL
+        f"""
+        UPDATE station_group
+        SET region = (
+            SELECT MIN(
+                CASE
+                    WHEN ols.pref_code IN ({tokyo_in}) THEN 'tokyo'
+                    WHEN ols.pref_code IN ({kinki_in}) THEN 'kinki'
+                    ELSE NULL
+                END
             )
-            ELSE (
-                SELECT MIN(ols2.region)
-                FROM station AS s2
-                JOIN station_component AS sc2 ON sc2.station_id = s2.id
-                JOIN station_anchor AS a2 ON a2.station_component_id = sc2.id
-                JOIN operational_line_stop AS ols2 ON ols2.station_anchor_id = a2.id
-                WHERE s2.group_id = station.group_id AND ols2.region IS NOT NULL
-            )
-        END
+            FROM station AS s
+            JOIN station_component AS sc ON sc.station_id = s.id
+            JOIN station_anchor AS a ON a.station_component_id = sc.id
+            JOIN operational_line_stop AS ols ON ols.station_anchor_id = a.id
+            WHERE s.group_id = station_group.id
+        )
         """
     )
 

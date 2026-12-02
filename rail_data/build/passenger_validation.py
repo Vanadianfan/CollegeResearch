@@ -16,6 +16,7 @@ from pathlib import Path
 
 from rail_data.paths import PROJECT_ROOT
 from rail_data.schema import connect_database
+from shared.console import print_dim, print_error, print_ok, print_task_header
 
 from .geometry import curve_signature
 from .models import Coord, RawPassengerStation, RawStation
@@ -311,18 +312,23 @@ def print_validation_summary(
     *,
     show_null_details: bool = False,
 ) -> None:
-    print("[OK] station_group.passengers 逆引き検証")
-    print(
-        f"  DB全体: {summary.database_group_count:,} 組 / "
-        f"数値 {summary.numeric_group_count:,} / NULL {summary.null_group_count:,}"
+    print_ok(
+        "station_group.passengers 逆引き検証: "
+        f"{summary.database_group_count:,} 組 "
+        f"(数値 {summary.numeric_group_count:,} / NULL {summary.null_group_count:,})"
     )
-    for reason, label in NULL_REASON_LABELS.items():
-        print(f"  NULL {label}: {summary.null_reason_counts.get(reason, 0):,} 組")
+    non_zero_reasons = [
+        f"{label}={summary.null_reason_counts.get(reason, 0):,}"
+        for reason, label in NULL_REASON_LABELS.items()
+        if summary.null_reason_counts.get(reason, 0) > 0
+    ]
+    if non_zero_reasons:
+        print_dim("  NULL 内訳: " + " / ".join(non_zero_reasons))
     if show_null_details:
         for check in summary.null_checks:
             sources = ",".join(check.primary_source_ids) or "-"
             statuses = ",".join(check.primary_status_codes) or "-"
-            print(
+            print_dim(
                 f"  [NULL] group#{check.group_id} {check.display_name} "
                 f"({check.group_code}) reason={check.reason}, "
                 f"source_rows={check.source_record_count}, "
@@ -365,6 +371,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    print_task_header("乗降客数 独立逆引き検証 (rail_data.build.passenger_validation)")
     n02_input = locate_input(args.input)
     s12_input = locate_s12_input(args.s12_input)
     n02_curves, _, n02_stations = parse_n02(n02_input)

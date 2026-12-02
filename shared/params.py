@@ -6,6 +6,20 @@ from dataclasses import dataclass
 
 DEFAULT_TIME_CUTOFF_S: float = 7200.0  # 預設時間截斷閾值: 120分鐘 (7200秒)
 
+REGION_PREF_CODES: dict[str, tuple[str, ...]] = {
+    "tokyo": ("11", "12", "13", "14"),
+    "kinki": ("25", "26", "27", "28", "29", "30"),
+}
+
+
+def classify_pref_region(pref_code: str | None) -> str | None:
+    """都道府県コード（2桁文字列）から都市圏区分 ('tokyo' / 'kinki' / None) を返す。"""
+    normalized = pref_code.strip().zfill(2) if pref_code and pref_code.strip() else ""
+    for region, codes in REGION_PREF_CODES.items():
+        if normalized in codes:
+            return region
+    return None
+
 
 @dataclass(frozen=True)
 class NetworkParams:

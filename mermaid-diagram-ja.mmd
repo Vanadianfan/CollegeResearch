@@ -7,15 +7,15 @@ flowchart TB
     subgraph ZONE_EKI["③ ekidata 運行系統ネットワーク層"]
         direction TB
         OL["operational_line<br/>運行系統定義と路線属性"]:::operational
-        OLS["operational_line_stop<br/>停車駅順・都道府県/都市圏区分<br/>全国・地域別中心性指標"]:::operational
+        OLS["operational_line_stop<br/>停車駅順・都道府県コード"]:::operational
         OE["operational_edge<br/>隣接停車駅区間・距離・所要時間"]:::operational
         OEHAS["operational_edge_has_<br/>graph_edge<br/>運行区間が辿る縮約エッジ順"]:::operational
     end
 
     subgraph ZONE_PHYS["① 共通物理鉄道層（駅実体・軌道トポロジー）"]
         direction TB
-        SG["station_group<br/>駅グループと乗降客数"]:::phys
-        S["station<br/>路線ごとの駅実体<br/>都市圏区分（可視化分類用）"]:::phys
+        SG["station_group<br/>駅グループ・都市圏区分・中点座標・<br/>乗降客数・周辺人口・群組中心性"]:::phys
+        S["station<br/>路線ごとの駅実体"]:::phys
         SC["station_component<br/>駅ジオメトリの連結成分"]:::phys
         SA["station_anchor<br/>軌道上の駅代表点"]:::phys
         NN["network_node<br/>端点・屈曲・分岐ノード"]:::phys
