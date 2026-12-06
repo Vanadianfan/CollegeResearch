@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-SCRIPTS_DIR = PROJECT_ROOT / "scripts"
+SCRIPTS_DIR = PROJECT_ROOT / "shared" / "scripts"
 VENV_SETUP = SCRIPTS_DIR / "setup_venv.py"
 DATA_SETUP = SCRIPTS_DIR / "download_raw_data.py"
 
@@ -37,8 +37,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dataset",
         action="append",
-        choices=("n02", "s12", "population", "ekidata"),
-        help="取得するデータ。複数回指定可。省略時は n02、s12、population。",
+        choices=("n02", "s12", "population", "economic", "ekidata"),
+        help="取得するデータ。複数回指定可。省略時は n02、s12、population、economic。",
     )
     parser.add_argument(
         "--force-download",

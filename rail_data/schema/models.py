@@ -65,7 +65,8 @@ class StationGroup(RailBase):
     region: Mapped[str | None] = mapped_column(TEXT)
     midpoint_lon: Mapped[float | None] = mapped_column(REAL)
     midpoint_lat: Mapped[float | None] = mapped_column(REAL)
-    surrounding_population: Mapped[float | None] = mapped_column(REAL)
+    residents: Mapped[float | None] = mapped_column(REAL)
+    employees: Mapped[float | None] = mapped_column(REAL)
     betweenness_centrality: Mapped[float | None] = mapped_column(
         REAL,
         default=0.0,
@@ -82,9 +83,8 @@ class StationGroup(RailBase):
     __table_args__ = (
         CheckConstraint(passengers.is_(None) | (passengers >= 0)),
         CheckConstraint(region.in_(("tokyo", "kinki"))),
-        CheckConstraint(
-            surrounding_population.is_(None) | (surrounding_population >= 0)
-        ),
+        CheckConstraint(residents.is_(None) | (residents >= 0)),
+        CheckConstraint(employees.is_(None) | (employees >= 0)),
         Index("idx_station_group_region", region),
     )
 

@@ -5,6 +5,8 @@ set -e
 echo
 ".venv/bin/python" -m population_data.build
 echo
+".venv/bin/python" -m population_data.build_economic
+echo
 ".venv/bin/python" -m population_data.calculate
 echo
 ".venv/bin/python" -m centrality.calculate

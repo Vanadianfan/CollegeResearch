@@ -37,7 +37,8 @@ class StationGroupRecord:
     region: str | None = None
     midpoint_lon: float | None = None
     midpoint_lat: float | None = None
-    surrounding_population: float | None = None
+    residents: float | None = None
+    employees: float | None = None
     betweenness_centrality: float = 0.0
     harmonic_centrality: float = 0.0
     regional_betweenness_centrality: float | None = None

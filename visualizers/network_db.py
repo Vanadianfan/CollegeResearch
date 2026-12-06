@@ -1024,7 +1024,8 @@ def load_visual_data(
             _group_col("region"),
             _group_col("midpoint_lon"),
             _group_col("midpoint_lat"),
-            _group_col("surrounding_population"),
+            _group_col("residents"),
+            _group_col("employees"),
             _group_col("betweenness_centrality"),
             _group_col("harmonic_centrality"),
             _group_col("regional_betweenness_centrality"),
@@ -1060,20 +1061,19 @@ def load_visual_data(
             "region": row[11],
             "group_midpoint_lon": None if row[12] is None else round(float(row[12]), 8),
             "group_midpoint_lat": None if row[13] is None else round(float(row[13]), 8),
-            "surrounding_population": None
-            if row[14] is None
-            else round(float(row[14]), 1),
-            "group_betweenness": None if row[15] is None else round(float(row[15]), 6),
-            "group_harmonic": None if row[16] is None else round(float(row[16]), 6),
+            "residents": None if row[14] is None else round(float(row[14]), 1),
+            "employees": None if row[15] is None else round(float(row[15]), 1),
+            "group_betweenness": None if row[16] is None else round(float(row[16]), 6),
+            "group_harmonic": None if row[17] is None else round(float(row[17]), 6),
             "group_regional_betweenness": None
-            if row[17] is None
-            else round(float(row[17]), 6),
-            "group_regional_harmonic": None
             if row[18] is None
             else round(float(row[18]), 6),
-            "line": row[19],
-            "line_name": row[20],
-            "topology": row[21],
+            "group_regional_harmonic": None
+            if row[19] is None
+            else round(float(row[19]), 6),
+            "line": row[20],
+            "line_name": row[21],
+            "topology": row[22],
         }
         for row in connection.execute(station_stmt)
     ]
@@ -2510,18 +2510,25 @@ canvas.dragging { cursor: grabbing; }
       const passengers = station.passengers === null
         ? "欠測（完全な組合計を確定できません）"
         : `${station.passengers.toLocaleString("ja-JP")} 人/日`;
-      const surroundingPopLine = (
-        station.surrounding_population !== null
-        && station.surrounding_population !== undefined
+      const residentsLine = (
+        station.residents !== null
+        && station.residents !== undefined
       )
-        ? [`周辺人口（距離減衰）：${Math.round(station.surrounding_population).toLocaleString("ja-JP")} 人`]
+        ? [`周辺居住人口（距離減衰）：${Math.round(station.residents).toLocaleString("ja-JP")} 人`]
+        : [];
+      const employeesLine = (
+        station.employees !== null
+        && station.employees !== undefined
+      )
+        ? [`周辺従業者数（距離減衰）：${Math.round(station.employees).toLocaleString("ja-JP")} 人`]
         : [];
       const midpointLine = formatGroupMidpointLine(station);
       const detailLines = [
         `${station.group_name}（グループ #${station.group}）`,
         `グループコード：${station.group_code}`,
         `2024年1日あたり乗降客数：${passengers}`,
-        ...surroundingPopLine,
+        ...residentsLine,
+        ...employeesLine,
         ...(midpointLine ? [midpointLine] : []),
         ...(legacy ? [] : formatGroupCentralityLines(station)),
         `同グループの表示駅：${members.length}件`,

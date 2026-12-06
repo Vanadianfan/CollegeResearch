@@ -13,6 +13,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from download_economic_data import download_economic_data
 from download_n02_data import download_n02_data
 from download_population_data import download_population_data
 from download_s12_data import download_s12_data
@@ -26,7 +27,7 @@ EKIDATA_JOIN_URL = "https://ekidata.jp/dl/f.php?t=6&d=20260618"
 EKIDATA_LINE_URL = "https://ekidata.jp/dl/f.php?t=3&d=20260618"
 EKIDATA_STATION_URL = "https://ekidata.jp/dl/f.php?t=5&d=20260713"
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RAW_DATA_DIR = PROJECT_ROOT / "raw_data"
 USER_AGENT = "railway-research-raw-data-downloader/1.0"
 CHUNK_SIZE = 1024 * 1024
@@ -62,7 +63,7 @@ EKIDATA_DOWNLOADS: tuple[Download, ...] = (
     ),
 )
 
-DATASET_NAMES = ("n02", "s12", "population", "ekidata")
+DATASET_NAMES = ("n02", "s12", "population", "economic", "ekidata")
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,8 +76,9 @@ def parse_args() -> argparse.Namespace:
         choices=DATASET_NAMES,
         dest="datasets",
         help=(
-            "取得対象。複数回指定可。省略時は公開データの n02、s12、population。"
+            "取得対象。複数回指定可。省略時は公開データの n02、s12、population、economic。"
             "population は2020年250m人口の全国ZIP、"
+            "economic は2021年経済センサス500mメッシュの全国ZIP、"
             "ekidata はログイン Cookie が必要です。"
         ),
     )
@@ -122,6 +124,9 @@ def print_downloads() -> None:
     print("[population]")
     print("  raw_data/e-stat_population_2020_250m/")
     print("    e-Stat T001142（一次メッシュ一覧を実行時に自動取得）")
+    print("[economic]")
+    print("  raw_data/e-stat_economic_2021_500m/")
+    print("    e-Stat T001162（一次メッシュ一覧を実行時に自動取得）")
     print("[ekidata]")
     for item in EKIDATA_DOWNLOADS:
         print(f"  {item.destination.relative_to(PROJECT_ROOT)}")
@@ -220,7 +225,7 @@ def main() -> int:
         print_downloads()
         return 0
 
-    datasets = args.datasets or ["n02", "s12", "population"]
+    datasets = args.datasets or ["n02", "s12", "population", "economic"]
     try:
         for dataset in datasets:
             if dataset == "n02":
@@ -231,6 +236,13 @@ def main() -> int:
                 download_population_data(
                     mesh_codes=None,
                     output=RAW_DATA_DIR / "e-stat_population_2020_250m",
+                    force=args.force,
+                    workers=4,
+                )
+            elif dataset == "economic":
+                download_economic_data(
+                    mesh_codes=None,
+                    output=RAW_DATA_DIR / "e-stat_economic_2021_500m",
                     force=args.force,
                     workers=4,
                 )

@@ -1,7 +1,11 @@
-"""Calculate distance-decayed surrounding population for every station_group.
+"""Calculate distance-decayed surrounding residents and employees for every station_group.
 
-Uses 2020 JGD2011 250 m census population meshes (T001142001) and GRS80 geodesic
-distances between each station_group centroid and each mesh centroid.
+Uses:
+- 2020 JGD2011 250 m census population meshes (T001142001) -> ``station_group.residents``
+- 2021 JGD2011 500 m economic-census meshes (T001162022) -> ``station_group.employees``
+
+Both indicators aggregate mesh counts using GRS80 geodesic distances between each
+station_group centroid and each mesh centroid.
 
 Default parameters are anchored to Ministry of Land, Infrastructure, Transport
 and Tourism (国土交通省) standards:
@@ -24,8 +28,9 @@ from pathlib import Path
 from pyproj import Geod
 from sqlalchemy import Connection, bindparam, func, inspect, select, update
 
+from population_data.economic_schema import EconomicMesh
 from population_data.schema import PopulationMesh
-from rail_data.paths import POPULATION_DB_PATH, PROJECT_ROOT
+from rail_data.paths import ECONOMIC_DB_PATH, POPULATION_DB_PATH, PROJECT_ROOT
 from rail_data.schema import (
     NetworkNode,
     Station,
@@ -34,7 +39,7 @@ from rail_data.schema import (
     ranked_station_anchors_cte,
 )
 from shared.console import print_dim, print_done, print_section, print_task_header
-from shared.db import AddColumn, create_sqlite_engine
+from shared.db import AddColumn, RenameColumn, create_sqlite_engine
 
 DEFAULT_RAIL_DB = PROJECT_ROOT / "rail_network.sqlite"
 DEFAULT_MAX_RADIUS_M = 3000.0
@@ -44,8 +49,8 @@ SPATIAL_CELL_DEG = 0.02
 GEOD = Geod(ellps="GRS80")
 
 
-def ensure_surrounding_population_columns(connection: Connection) -> None:
-    """Ensure midpoint_lon, midpoint_lat, and surrounding_population columns exist."""
+def ensure_population_columns(connection: Connection) -> None:
+    """Ensure midpoint_lon, midpoint_lat, residents, and employees columns exist."""
     columns = {
         col["name"] for col in inspect(connection).get_columns("station_group")
     }
@@ -54,12 +59,25 @@ def ensure_surrounding_population_columns(connection: Connection) -> None:
         connection.execute(AddColumn(sg_table.c.midpoint_lon))
     if "midpoint_lat" not in columns:
         connection.execute(AddColumn(sg_table.c.midpoint_lat))
-    if "surrounding_population" not in columns:
+    if "residents" not in columns:
+        if "surrounding_population" in columns:
+            connection.execute(
+                RenameColumn(sg_table, "surrounding_population", "residents")
+            )
+        else:
+            connection.execute(
+                AddColumn(
+                    sg_table.c.residents,
+                    check=StationGroup.residents.is_(None)
+                    | (StationGroup.residents >= 0),
+                )
+            )
+    if "employees" not in columns:
         connection.execute(
             AddColumn(
-                sg_table.c.surrounding_population,
-                check=StationGroup.surrounding_population.is_(None)
-                | (StationGroup.surrounding_population >= 0),
+                sg_table.c.employees,
+                check=StationGroup.employees.is_(None)
+                | (StationGroup.employees >= 0),
             )
         )
     connection.commit()
@@ -123,34 +141,50 @@ def load_station_group_centroids(
     return centroids
 
 
-def load_population_grid(
-    population_db: Path,
+def _load_mesh_grid(
+    database_path: Path,
+    model: type[PopulationMesh] | type[EconomicMesh],
+    value_col: object,
 ) -> tuple[dict[tuple[int, int], list[tuple[float, float, int]]], int]:
-    """Load 250 m population mesh centroids into a uniform degree spatial grid."""
+    """Load positive-value mesh centroids into a uniform degree spatial grid."""
     grid: dict[tuple[int, int], list[tuple[float, float, int]]] = defaultdict(list)
     count = 0
-    engine = create_sqlite_engine(population_db, readonly=True)
+    engine = create_sqlite_engine(database_path, readonly=True)
     try:
         with engine.connect() as con:
             stmt = select(
-                PopulationMesh.west_lon,
-                PopulationMesh.south_lat,
-                PopulationMesh.east_lon,
-                PopulationMesh.north_lat,
-                PopulationMesh.population,
-            ).where(PopulationMesh.population > 0)
-            for west, south, east, north, pop in con.execute(stmt):
+                model.west_lon,
+                model.south_lat,
+                model.east_lon,
+                model.north_lat,
+                value_col,  # type: ignore[arg-type]
+            ).where(value_col > 0)  # type: ignore[operator]
+            for west, south, east, north, value in con.execute(stmt):
                 mlon = (west + east) * 0.5
                 mlat = (south + north) * 0.5
                 cell = (
                     math.floor(mlon / SPATIAL_CELL_DEG),
                     math.floor(mlat / SPATIAL_CELL_DEG),
                 )
-                grid[cell].append((mlon, mlat, int(pop)))
+                grid[cell].append((mlon, mlat, int(value)))
                 count += 1
     finally:
         engine.dispose()
     return grid, count
+
+
+def load_population_grid(
+    population_db: Path,
+) -> tuple[dict[tuple[int, int], list[tuple[float, float, int]]], int]:
+    """Load 250 m population mesh centroids into a uniform degree spatial grid."""
+    return _load_mesh_grid(population_db, PopulationMesh, PopulationMesh.population)
+
+
+def load_economic_grid(
+    economic_db: Path,
+) -> tuple[dict[tuple[int, int], list[tuple[float, float, int]]], int]:
+    """Load 500 m economic-census mesh centroids into a uniform degree spatial grid."""
+    return _load_mesh_grid(economic_db, EconomicMesh, EconomicMesh.employees)
 
 
 def compute_weight(distance_m: float, decay_scale_m: float, decay_model: str) -> float:
@@ -164,7 +198,7 @@ def compute_weight(distance_m: float, decay_scale_m: float, decay_model: str) ->
     raise ValueError(f"未対応の減衰モデルです: {decay_model!r}")
 
 
-def calculate_group_surrounding_populations(
+def calculate_group_decayed_totals(
     centroids: list[tuple[int, str, float, float]],
     mesh_grid: dict[tuple[int, int], list[tuple[float, float, int]]],
     *,
@@ -172,7 +206,7 @@ def calculate_group_surrounding_populations(
     decay_scale_m: float = DEFAULT_DECAY_SCALE_M,
     decay_model: str = DEFAULT_DECAY_MODEL,
 ) -> dict[int, float]:
-    """Compute distance-decayed surrounding population for every station_group."""
+    """Compute distance-decayed mesh totals for every station_group."""
     if max_radius_m <= 0:
         raise ValueError(f"max_radius_m は正の数である必要があります: {max_radius_m}")
     if decay_model != "none" and decay_scale_m <= 0:
@@ -194,61 +228,70 @@ def calculate_group_surrounding_populations(
 
         cand_lons: list[float] = []
         cand_lats: list[float] = []
-        cand_pops: list[int] = []
+        cand_vals: list[int] = []
         for gx in range(gx0, gx1 + 1):
             for gy in range(gy0, gy1 + 1):
-                for mlon, mlat, pop in mesh_grid.get((gx, gy), ()):
+                for mlon, mlat, val in mesh_grid.get((gx, gy), ()):
                     cand_lons.append(mlon)
                     cand_lats.append(mlat)
-                    cand_pops.append(pop)
+                    cand_vals.append(val)
 
-        if not cand_pops:
+        if not cand_vals:
             results[group_id] = 0.0
             continue
 
         _, _, distances = GEOD.inv(
-            [lon] * len(cand_pops),
-            [lat] * len(cand_pops),
+            [lon] * len(cand_vals),
+            [lat] * len(cand_vals),
             cand_lons,
             cand_lats,
         )
         total = 0.0
-        for dist_m, pop in zip(distances, cand_pops):
+        for dist_m, val in zip(distances, cand_vals):
             if dist_m <= max_radius_m:
-                total += pop * compute_weight(float(dist_m), decay_scale_m, decay_model)
+                total += val * compute_weight(float(dist_m), decay_scale_m, decay_model)
         results[group_id] = round(total, 2)
 
     return results
 
 
-def calculate_and_update_surrounding_population(
+def calculate_and_update_population(
     rail_db: Path | str = DEFAULT_RAIL_DB,
     population_db: Path | str = POPULATION_DB_PATH,
+    economic_db: Path | str = ECONOMIC_DB_PATH,
     *,
     max_radius_m: float = DEFAULT_MAX_RADIUS_M,
     decay_scale_m: float = DEFAULT_DECAY_SCALE_M,
     decay_model: str = DEFAULT_DECAY_MODEL,
-) -> dict[int, float]:
-    """Calculate surrounding population for all station_groups and write to SQLite."""
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Calculate surrounding residents & employees for all station_groups and write to SQLite."""
     rail_path = Path(rail_db).expanduser().resolve()
     pop_path = Path(population_db).expanduser().resolve()
+    econ_path = Path(economic_db).expanduser().resolve()
     if not rail_path.is_file():
         raise FileNotFoundError(f"鉄道DBが見つかりません: {rail_path}")
     if not pop_path.is_file():
         raise FileNotFoundError(f"人口メッシュDBが見つかりません: {pop_path}")
+    if not econ_path.is_file():
+        raise FileNotFoundError(f"経済センサスメッシュDBが見つかりません: {econ_path}")
 
     t0 = time.time()
     print_task_header(
-        "駅グループ周辺人口算出 (population_data.calculate)",
+        "駅グループ周辺人口（居住人口・従業者数）算出 (population_data.calculate)",
         f"max_radius={max_radius_m:.0f}m / model={decay_model} / decay_scale={decay_scale_m:.0f}m",
     )
-    mesh_grid, mesh_count = load_population_grid(pop_path)
-    print(f"  人口メッシュ読込: {mesh_count:,} 件 ({time.time() - t0:.2f}s)")
+    residents_grid, residents_mesh_count = load_population_grid(pop_path)
+    print(f"  250m 居住人口メッシュ読込: {residents_mesh_count:,} 件 ({time.time() - t0:.2f}s)")
+    t_econ = time.time()
+    employees_grid, employees_mesh_count = load_economic_grid(econ_path)
+    print(
+        f"  500m 従業者数メッシュ読込: {employees_mesh_count:,} 件 ({time.time() - t_econ:.2f}s)"
+    )
 
     engine = create_sqlite_engine(rail_path, foreign_keys=True)
     try:
         with engine.connect() as con:
-            ensure_surrounding_population_columns(con)
+            ensure_population_columns(con)
             centroids = load_station_group_centroids(con)
             if centroids:
                 con.execute(
@@ -269,56 +312,87 @@ def calculate_and_update_surrounding_population(
                 )
             con.commit()
 
-            print_section(f"駅グループ中点保存・周辺人口算出 ({len(centroids):,} 組)")
+            print_section(
+                f"駅グループ中点保存・居住人口/従業者数算出 ({len(centroids):,} 組)"
+            )
             t1 = time.time()
-            pop_by_group = calculate_group_surrounding_populations(
+            residents_by_group = calculate_group_decayed_totals(
                 centroids,
-                mesh_grid,
+                residents_grid,
+                max_radius_m=max_radius_m,
+                decay_scale_m=decay_scale_m,
+                decay_model=decay_model,
+            )
+            employees_by_group = calculate_group_decayed_totals(
+                centroids,
+                employees_grid,
                 max_radius_m=max_radius_m,
                 decay_scale_m=decay_scale_m,
                 decay_model=decay_model,
             )
 
-            if pop_by_group:
+            if centroids:
                 con.execute(
                     update(StationGroup)
                     .where(StationGroup.id == bindparam("b_id"))
                     .values(
-                        surrounding_population=bindparam("surrounding_population")
+                        residents=bindparam("residents"),
+                        employees=bindparam("employees"),
                     ),
                     [
-                        {"b_id": gid, "surrounding_population": val}
-                        for gid, val in pop_by_group.items()
+                        {
+                            "b_id": gid,
+                            "residents": residents_by_group[gid],
+                            "employees": employees_by_group[gid],
+                        }
+                        for gid, _name, _lon, _lat in centroids
                     ],
                 )
             con.commit()
 
-            top5 = con.execute(
+            top5_res = con.execute(
                 select(
                     StationGroup.display_name,
                     StationGroup.group_code,
-                    StationGroup.surrounding_population,
-                    StationGroup.passengers,
+                    StationGroup.residents,
                 )
-                .order_by(StationGroup.surrounding_population.desc())
+                .order_by(StationGroup.residents.desc())
                 .limit(5)
             ).all()
             print_dim(
-                "  上位5駅グループ: "
-                + " / ".join(f"{name}({spop:,.0f})" for name, _gc, spop, _pax in top5)
+                "  居住人口 (residents) 上位5駅グループ: "
+                + " / ".join(f"{name}({val:,.0f})" for name, _gc, val in top5_res)
+            )
+
+            top5_emp = con.execute(
+                select(
+                    StationGroup.display_name,
+                    StationGroup.group_code,
+                    StationGroup.employees,
+                )
+                .order_by(StationGroup.employees.desc())
+                .limit(5)
+            ).all()
+            print_dim(
+                "  従業者数 (employees) 上位5駅グループ: "
+                + " / ".join(f"{name}({val:,.0f})" for name, _gc, val in top5_emp)
             )
     finally:
         engine.dispose()
 
-    print_done(f"周辺人口更新完了: {len(centroids):,} 組 ({time.time() - t1:.2f}s / 合計 {time.time() - t0:.2f}s)")
-    return pop_by_group
+    print_done(
+        f"周辺人口（residents / employees）更新完了: {len(centroids):,} 組 "
+        f"({time.time() - t1:.2f}s / 合計 {time.time() - t0:.2f}s)"
+    )
+    return residents_by_group, employees_by_group
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "2020年250m人口メッシュから各 station_group の距離減衰周辺人口を算出し、"
-            "rail_network.sqlite の station_group.surrounding_population を更新します。"
+            "2020年250m居住人口メッシュと2021年500m経済センサスメッシュから各 station_group の"
+            "距離減衰周辺人口を算出し、rail_network.sqlite の station_group.residents / "
+            "station_group.employees を更新します。"
         )
     )
     parser.add_argument(
@@ -331,7 +405,13 @@ def parse_args() -> argparse.Namespace:
         "--population-db",
         type=Path,
         default=POPULATION_DB_PATH,
-        help="人口メッシュ SQLite（既定: population_mesh.sqlite）",
+        help="居住人口メッシュ SQLite（既定: population_mesh.sqlite）",
+    )
+    parser.add_argument(
+        "--economic-db",
+        type=Path,
+        default=ECONOMIC_DB_PATH,
+        help="経済センサスメッシュ SQLite（既定: economic_mesh.sqlite）",
     )
     parser.add_argument(
         "--max-radius",
@@ -362,9 +442,10 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-    calculate_and_update_surrounding_population(
+    calculate_and_update_population(
         rail_db=args.rail_db,
         population_db=args.population_db,
+        economic_db=args.economic_db,
         max_radius_m=args.max_radius,
         decay_scale_m=args.decay_scale,
         decay_model=args.decay_model,

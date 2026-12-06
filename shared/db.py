@@ -85,6 +85,25 @@ def _compile_add_column(element: AddColumn, compiler: Any, **kw: Any) -> str:
     return f"ALTER TABLE {table_name} ADD COLUMN {col_spec}"
 
 
+class RenameColumn(DDLElement):
+    """SQLite ALTER TABLE ... RENAME COLUMN ... TO ... DDL construct."""
+
+    inherit_cache = False
+
+    def __init__(self, table: sa.Table, old_name: str, new_name: str) -> None:
+        self.table = table
+        self.old_name = _validate_pragma_identifier(old_name)
+        self.new_name = _validate_pragma_identifier(new_name)
+
+
+@compiles(RenameColumn, "sqlite")
+def _compile_rename_column(element: RenameColumn, compiler: Any, **kw: Any) -> str:
+    table_name = compiler.preparer.format_table(element.table)
+    old_col = compiler.preparer.quote(element.old_name)
+    new_col = compiler.preparer.quote(element.new_name)
+    return f"ALTER TABLE {table_name} RENAME COLUMN {old_col} TO {new_col}"
+
+
 def get_user_version(connection: Connection) -> int:
     """Return SQLite PRAGMA user_version for an active SQLAlchemy connection."""
     return int(connection.execute(PragmaRead("user_version")).scalar_one())

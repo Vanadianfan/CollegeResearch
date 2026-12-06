@@ -31,7 +31,7 @@ def population_archives(raw_root: Path) -> list[Path]:
     if not root.is_dir():
         raise FileNotFoundError(
             f"人口メッシュの保存先が見つかりません: {root}\n"
-            "scripts/download_population_data.py を先に実行してください。"
+            "shared/scripts/download_population_data.py を先に実行してください。"
         )
     archives = sorted(path for path in root.glob(f"{EXPECTED_PREFIX}*.zip"))
     if not archives:

@@ -21,9 +21,11 @@ python -m centrality.sensitivity --region tokyo --cutoff --force
 python -m centrality.sensitivity --region kinki --unbounded --force
 python -m centrality.sensitivity --region all --cutoff --force
 
-# 下載、整理並檢查2020年250m人口資料，並計算各車站群（station_group）距離減衰周邊人口
-python scripts/download_population_data.py
+# 下載、整理並檢查2020年250m居住人口與2021年500m經濟普查從業者網格資料，並計算各車站群（station_group）距離減衰周邊居住人口（residents）與從業者數（employees）
+python shared/scripts/download_population_data.py
+python shared/scripts/download_economic_data.py
 python -m population_data.build
+python -m population_data.build_economic
 python -m population_data.calculate
 python -m visualizers.population_mesh --open
 ```
