@@ -17,7 +17,6 @@ from download_n02_data import download_n02_data
 from download_population_data import download_population_data
 from download_s12_data import download_s12_data
 
-
 # ---------------------------------------------------------------------------
 # Ekidata.jp parameters remain here because it is the only optional source
 # requiring a login cookie.  Public datasets have independent downloaders.

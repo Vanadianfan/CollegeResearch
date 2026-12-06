@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import math
-from typing import Iterator
+from collections.abc import Iterator
 
 from pyproj import Geod
 
 from .models import Coord, RawSegment
-
 
 COORDINATE_DIGITS = 8
 DEFAULT_POINT_ON_SEGMENT_TOLERANCE = 5e-8

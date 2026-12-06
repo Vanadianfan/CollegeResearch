@@ -4,12 +4,27 @@ from __future__ import annotations
 
 import argparse
 import os
-import sqlite3
 import tempfile
 from collections import Counter
 from pathlib import Path
 
+from sqlalchemy import Connection, func, select
+
 from rail_data.paths import PROJECT_ROOT
+from rail_data.schema import (
+    AtomicSegment,
+    GraphEdge,
+    NetworkNode,
+    OperationalEdge,
+    OperationalLine,
+    OperationalLineStop,
+    RailBase,
+    RailLine,
+    Station,
+    StationAnchor,
+    StationConnection,
+    StationGroup,
+)
 from shared.console import (
     print_dim,
     print_done,
@@ -17,6 +32,7 @@ from shared.console import (
     print_task_header,
     print_warn,
 )
+from shared.db import create_sqlite_engine
 
 from .builder import build_database_model
 from .corrections import load_corrections
@@ -26,10 +42,9 @@ from .models import (
     AppliedSplitMergeCorrection,
     Correction,
     ImportIssue,
-    PassengerAggregationSummary,
     ParallelDirectionAssignment,
     ParallelDirectionSkip,
-    SplitMergeCorrection,
+    PassengerAggregationSummary,
 )
 from .passenger_validation import (
     print_validation_summary,
@@ -38,7 +53,6 @@ from .passenger_validation import (
 from .passengers import apply_group_passengers, locate_s12_input, parse_s12_2024
 from .persistence import create_schema, validate_database, write_model
 from .source import locate_input, parse_n02
-
 
 DEFAULT_CORRECTIONS = Path(__file__).with_name("correction.txt")
 
@@ -97,7 +111,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def print_summary(
-    connection: sqlite3.Connection,
+    connection: Connection,
     output_path: Path,
     issues: list[ImportIssue],
     applied_corrections: list[AppliedCorrectionResult],
@@ -108,22 +122,24 @@ def print_summary(
     *,
     verbose: bool = False,
 ) -> None:
-    def _cnt(table: str) -> int:
-        return int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    def _cnt(model: type[RailBase]) -> int:
+        return int(
+            connection.scalar(select(func.count()).select_from(model)) or 0
+        )
 
     print_done(f"SQLite 作成完了: {output_path}")
     print(
-        f"  物理層: 路線 {_cnt('rail_line'):,} / 駅グループ {_cnt('station_group'):,} / "
-        f"駅 {_cnt('station'):,} (アンカー {_cnt('station_anchor'):,}) / "
-        f"ノード {_cnt('network_node'):,} / 線分 {_cnt('atomic_segment'):,}"
+        f"  物理層: 路線 {_cnt(RailLine):,} / 駅グループ {_cnt(StationGroup):,} / "
+        f"駅 {_cnt(Station):,} (アンカー {_cnt(StationAnchor):,}) / "
+        f"ノード {_cnt(NetworkNode):,} / 線分 {_cnt(AtomicSegment):,}"
     )
     print(
-        f"  接続層: graph_edge {_cnt('graph_edge'):,} / station_connection {_cnt('station_connection'):,} / "
+        f"  接続層: graph_edge {_cnt(GraphEdge):,} / station_connection {_cnt(StationConnection):,} / "
         f"左側通行一方向区間 {len(parallel_direction_assignments):,} (スキップ {len(parallel_direction_skips):,})"
     )
     print(
-        f"  運行系統層: operational_line {_cnt('operational_line'):,} / "
-        f"停車駅 {_cnt('operational_line_stop'):,} / 接続 {_cnt('operational_edge'):,}"
+        f"  運行系統層: operational_line {_cnt(OperationalLine):,} / "
+        f"停車駅 {_cnt(OperationalLineStop):,} / 接続 {_cnt(OperationalEdge):,}"
     )
     print(
         "  2024年乗降客数 (S12-25): "
@@ -203,12 +219,13 @@ def main() -> None:
     )
     os.close(temp_fd)
     temp_path = Path(temp_name)
+    engine = create_sqlite_engine(temp_path, build_pragmas=True)
     try:
-        with sqlite3.connect(temp_path) as connection:
+        with engine.connect() as connection:
             create_schema(connection)
-            with connection:
-                write_model(connection, model)
-                validate_database(connection)
+            write_model(connection, model)
+            validate_database(connection)
+            connection.commit()
             passenger_validation_summary = validate_station_group_passengers(
                 connection,
                 curves,
@@ -243,6 +260,7 @@ def main() -> None:
             print_validation_summary(passenger_validation_summary)
         os.replace(temp_path, output_path)
     finally:
+        engine.dispose()
         if temp_path.exists():
             temp_path.unlink()
 

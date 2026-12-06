@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import IO, Iterator
+from typing import IO
 
 from rail_data.paths import N02_GML_ROOT, N02_XML_PATH, N02_ZIP_PATH
 
 from .models import Coord, RawSection, RawStation, RouteKey
-
 
 GML_NS = "http://www.opengis.net/gml/3.2"
 KSJ_NS = "http://nlftp.mlit.go.jp/ksj/schemas/ksj-app"

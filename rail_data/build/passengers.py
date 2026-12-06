@@ -10,9 +10,10 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import IO, Iterator
+from typing import IO
 
 from rail_data.paths import S12_GML_ROOT, S12_XML_PATH, S12_ZIP_PATH
 
@@ -34,7 +35,6 @@ from .source import (
     local_name,
     parse_pos_list,
 )
-
 
 S12_FEATURE_NAME = "TheNumberofTheStationPassengersGettingonandoff"
 VALID_DUPLICATE_CODES = {"1", "2", "3"}

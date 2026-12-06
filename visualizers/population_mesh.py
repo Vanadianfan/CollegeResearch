@@ -5,19 +5,34 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import sqlite3
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sqlalchemy import Connection, func, inspect, literal, or_, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import aliased
+
 from population_data.mesh import fifth_mesh_bounds
 from population_data.schema import (
     POPULATION_SCHEMA_VERSION,
+    PopulationMesh,
+    PopulationMetadata,
     PopulationSchemaMismatchError,
     connect_database,
 )
 from rail_data.paths import POPULATION_DB_PATH, PROJECT_ROOT
+from rail_data.schema import (
+    AtomicSegment,
+    NetworkNode,
+    RailLine,
+    Station,
+    StationAnchor,
+    StationComponent,
+    StationGroup,
+)
 from shared.console import print_done, print_error, print_task_header
+from shared.db import create_sqlite_engine, get_user_version
 
 
 @dataclass(slots=True)
@@ -55,9 +70,9 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
+def validate_database(connection: Connection) -> list[CheckResult]:
     results: list[CheckResult] = []
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    version = get_user_version(connection)
     results.append(
         CheckResult(
             "OK" if version == POPULATION_SCHEMA_VERSION else "ERROR",
@@ -66,7 +81,11 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
             else f"schema version={version}（期待値 {POPULATION_SCHEMA_VERSION}）",
         )
     )
-    metadata = dict(connection.execute("SELECT key, value FROM metadata"))
+    metadata = dict(
+        connection.execute(
+            select(PopulationMetadata.key, PopulationMetadata.value)
+        ).all()
+    )
     expected_metadata = {
         "census_year": "2020",
         "datum": "JGD2011",
@@ -87,12 +106,12 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
     row_count, population_sum, primary_count = connection.execute(
-        """
-        SELECT COUNT(*), COALESCE(SUM(population), 0),
-               COUNT(DISTINCT primary_mesh_code)
-        FROM population_mesh
-        """
-    ).fetchone()
+        select(
+            func.count(),
+            func.coalesce(func.sum(PopulationMesh.population), 0),
+            func.count(func.distinct(PopulationMesh.primary_mesh_code)),
+        ).select_from(PopulationMesh)
+    ).one()
     results.append(
         CheckResult(
             "ERROR" if row_count == 0 else "OK",
@@ -100,30 +119,38 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
             f"人口合計 {population_sum:,}",
         )
     )
-    invalid = connection.execute(
-        """
-        SELECT mesh_code FROM population_mesh
-        WHERE length(mesh_code) != 10
-           OR mesh_code GLOB '*[^0-9]*'
-           OR primary_mesh_code != substr(mesh_code, 1, 4)
-           OR population < 0
-        LIMIT 10
-        """
-    ).fetchall()
+    invalid = list(
+        connection.scalars(
+            select(PopulationMesh.mesh_code)
+            .where(
+                or_(
+                    func.length(PopulationMesh.mesh_code) != 10,
+                    PopulationMesh.mesh_code.op("GLOB")("*[^0-9]*"),
+                    PopulationMesh.primary_mesh_code
+                    != func.substr(PopulationMesh.mesh_code, 1, 4),
+                    PopulationMesh.population < 0,
+                )
+            )
+            .limit(10)
+        ).all()
+    )
     results.append(
         CheckResult(
             "ERROR" if invalid else "OK",
             "コード・人口値が不正" if invalid else "メッシュコードと人口値の形式が正常",
-            [row[0] for row in invalid],
+            invalid,
         )
     )
 
     geometry_errors: list[str] = []
     for row in connection.execute(
-        """
-        SELECT mesh_code, west_lon, south_lat, east_lon, north_lat
-        FROM population_mesh
-        """
+        select(
+            PopulationMesh.mesh_code,
+            PopulationMesh.west_lon,
+            PopulationMesh.south_lat,
+            PopulationMesh.east_lon,
+            PopulationMesh.north_lat,
+        )
     ):
         bounds = fifth_mesh_bounds(row[0])
         expected = (
@@ -157,7 +184,7 @@ def print_results(results: list[CheckResult]) -> None:
 
 
 def choose_primary_meshes(
-    connection: sqlite3.Connection,
+    connection: Connection,
     requested: list[str] | None,
 ) -> list[str]:
     if requested:
@@ -165,31 +192,33 @@ def choose_primary_meshes(
         if any(len(code) != 4 or not code.isdigit() for code in codes):
             raise ValueError("--primary-mesh は4桁で指定してください。")
     else:
-        tokyo = connection.execute(
-            "SELECT 1 FROM population_mesh WHERE primary_mesh_code='5339' LIMIT 1"
-        ).fetchone()
+        tokyo = connection.scalar(
+            select(literal(1))
+            .select_from(PopulationMesh)
+            .where(PopulationMesh.primary_mesh_code == "5339")
+            .limit(1)
+        )
         if tokyo:
             codes = ["5339"]
         else:
-            row = connection.execute(
-                """
-                SELECT primary_mesh_code
-                FROM population_mesh
-                GROUP BY primary_mesh_code
-                ORDER BY COUNT(*) DESC, primary_mesh_code
-                LIMIT 1
-                """
-            ).fetchone()
-            if row is None:
+            top_code = connection.scalar(
+                select(PopulationMesh.primary_mesh_code)
+                .group_by(PopulationMesh.primary_mesh_code)
+                .order_by(func.count().desc(), PopulationMesh.primary_mesh_code)
+                .limit(1)
+            )
+            if top_code is None:
                 raise ValueError("表示できる人口メッシュがありません。")
-            codes = [row[0]]
+            codes = [top_code]
     missing = [
         code
         for code in codes
-        if connection.execute(
-            "SELECT 1 FROM population_mesh WHERE primary_mesh_code=? LIMIT 1",
-            (code,),
-        ).fetchone()
+        if connection.scalar(
+            select(literal(1))
+            .select_from(PopulationMesh)
+            .where(PopulationMesh.primary_mesh_code == code)
+            .limit(1)
+        )
         is None
     ]
     if missing:
@@ -205,61 +234,68 @@ def load_rail_overlay(
     if not path.is_file():
         return [], []
     west, south, east, north = bounds
-    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    engine = create_sqlite_engine(path, readonly=True)
     try:
-        tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        required = {
-            "atomic_segment",
-            "network_node",
-            "rail_line",
-            "station_anchor",
-            "station_component",
-            "station",
-            "station_group",
-        }
-        if not required <= tables:
-            return [], []
-        rail_segments = [
-            list(row)
-            for row in connection.execute(
-                """
-                SELECT n1.lon, n1.lat, n2.lon, n2.lat, rl.name
-                FROM atomic_segment AS segment
-                JOIN network_node AS n1 ON n1.id=segment.from_node_id
-                JOIN network_node AS n2 ON n2.id=segment.to_node_id
-                JOIN rail_line AS rl ON rl.id=segment.line_id
-                WHERE MIN(n1.lon, n2.lon) <= ?
-                  AND MAX(n1.lon, n2.lon) >= ?
-                  AND MIN(n1.lat, n2.lat) <= ?
-                  AND MAX(n1.lat, n2.lat) >= ?
-                """,
-                (east, west, north, south),
-            )
-        ]
-        stations = [
-            list(row)
-            for row in connection.execute(
-                """
-                SELECT DISTINCT n.lon, n.lat, sg.display_name
-                FROM station_anchor AS anchor
-                JOIN network_node AS n ON n.id=anchor.node_id
-                JOIN station_component AS component
-                  ON component.id=anchor.station_component_id
-                JOIN station AS station ON station.id=component.station_id
-                JOIN station_group AS sg ON sg.id=station.group_id
-                WHERE n.lon BETWEEN ? AND ? AND n.lat BETWEEN ? AND ?
-                """,
-                (west, east, south, north),
-            )
-        ]
-        return rail_segments, stations
+        with engine.connect() as connection:
+            tables = set(inspect(connection).get_table_names())
+            required = {
+                "atomic_segment",
+                "network_node",
+                "rail_line",
+                "station_anchor",
+                "station_component",
+                "station",
+                "station_group",
+            }
+            if not required <= tables:
+                return [], []
+            n1 = aliased(NetworkNode, name="n1")
+            n2 = aliased(NetworkNode, name="n2")
+            rail_segments = [
+                list(row)
+                for row in connection.execute(
+                    select(n1.lon, n1.lat, n2.lon, n2.lat, RailLine.name)
+                    .select_from(AtomicSegment)
+                    .join(n1, n1.id == AtomicSegment.from_node_id)
+                    .join(n2, n2.id == AtomicSegment.to_node_id)
+                    .join(RailLine, RailLine.id == AtomicSegment.line_id)
+                    .where(
+                        func.min(n1.lon, n2.lon) <= east,
+                        func.max(n1.lon, n2.lon) >= west,
+                        func.min(n1.lat, n2.lat) <= north,
+                        func.max(n1.lat, n2.lat) >= south,
+                    )
+                )
+            ]
+            stations = [
+                list(row)
+                for row in connection.execute(
+                    select(
+                        NetworkNode.lon,
+                        NetworkNode.lat,
+                        StationGroup.display_name,
+                    )
+                    .distinct()
+                    .select_from(StationAnchor)
+                    .join(NetworkNode, NetworkNode.id == StationAnchor.node_id)
+                    .join(
+                        StationComponent,
+                        StationComponent.id == StationAnchor.station_component_id,
+                    )
+                    .join(Station, Station.id == StationComponent.station_id)
+                    .join(
+                        StationGroup,
+                        StationGroup.id == Station.group_id,
+                    )
+                    .where(
+                        NetworkNode.lon.between(west, east),
+                        NetworkNode.lat.between(south, north),
+                    )
+                )
+            ]
+            return rail_segments, stations
     finally:
-        connection.close()
+        engine.dispose()
 
 
 def html_document(payload: dict[str, object]) -> str:
@@ -395,23 +431,26 @@ addEventListener('resize',()=>resize(false));resize(true);
 
 
 def create_visualizer(
-    connection: sqlite3.Connection,
+    connection: Connection,
     primary_codes: list[str],
     rail_database: Path,
     output_path: Path,
 ) -> None:
-    placeholders = ",".join("?" for _ in primary_codes)
     rows = connection.execute(
-        f"""
-        SELECT mesh_code, population, disclosure_status,
-               aggregation_target_mesh_code, aggregated_mesh_codes,
-               west_lon, south_lat, east_lon, north_lat
-        FROM population_mesh
-        WHERE primary_mesh_code IN ({placeholders})
-        ORDER BY mesh_code
-        """,
-        primary_codes,
-    ).fetchall()
+        select(
+            PopulationMesh.mesh_code,
+            PopulationMesh.population,
+            PopulationMesh.disclosure_status,
+            PopulationMesh.aggregation_target_mesh_code,
+            PopulationMesh.aggregated_mesh_codes,
+            PopulationMesh.west_lon,
+            PopulationMesh.south_lat,
+            PopulationMesh.east_lon,
+            PopulationMesh.north_lat,
+        )
+        .where(PopulationMesh.primary_mesh_code.in_(primary_codes))
+        .order_by(PopulationMesh.mesh_code)
+    ).all()
     if not rows:
         raise ValueError("表示対象の人口メッシュがありません。")
     bounds = (
@@ -442,7 +481,7 @@ def main() -> int:
     print_task_header("人口メッシュ検証・可視化 (visualizers.population_mesh)")
     try:
         connection = connect_database(args.database)
-    except (OSError, PopulationSchemaMismatchError, sqlite3.Error) as exc:
+    except (OSError, PopulationSchemaMismatchError, SQLAlchemyError) as exc:
         print_error(str(exc))
         return 1
     try:
@@ -461,7 +500,7 @@ def main() -> int:
             f"{database_path.stem}_visualizer.html"
         )
         create_visualizer(connection, primary_codes, args.rail_db, output)
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError, SQLAlchemyError) as exc:
         print_error(str(exc))
         return 1
     finally:

@@ -8,21 +8,21 @@ and proves that every NULL lacks a complete, safely attributable primary sum.
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from sqlalchemy import Connection, select
+
 from rail_data.paths import PROJECT_ROOT
-from rail_data.schema import connect_database
-from shared.console import print_dim, print_error, print_ok, print_task_header
+from rail_data.schema import StationGroup, connect_database
+from shared.console import print_dim, print_ok, print_task_header
 
 from .geometry import curve_signature
 from .models import Coord, RawPassengerStation, RawStation
 from .passengers import locate_s12_input, parse_s12_2024
 from .source import locate_input, parse_n02
-
 
 NULL_REASON_DATA_UNAVAILABLE = "data_unavailable"
 NULL_REASON_NONPUBLIC = "nonpublic"
@@ -196,7 +196,7 @@ def _null_reason(
 
 
 def validate_station_group_passengers(
-    connection: sqlite3.Connection,
+    connection: Connection,
     n02_curves: dict[str, list[list[Coord]]],
     n02_stations: list[RawStation],
     s12_curves: dict[str, list[list[Coord]]],
@@ -212,12 +212,13 @@ def validate_station_group_passengers(
     )
     n02_group_codes = {station.group_code for station in n02_stations}
     database_rows = connection.execute(
-        """
-        SELECT id, group_code, display_name, passengers
-        FROM station_group
-        ORDER BY id
-        """
-    ).fetchall()
+        select(
+            StationGroup.id,
+            StationGroup.group_code,
+            StationGroup.display_name,
+            StationGroup.passengers,
+        ).order_by(StationGroup.id)
+    ).all()
 
     errors: list[str] = []
     null_checks: list[NullPassengerCheck] = []

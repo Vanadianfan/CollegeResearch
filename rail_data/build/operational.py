@@ -6,13 +6,28 @@ import csv
 import heapq
 import math
 import re
-import sqlite3
 import unicodedata
 from collections import Counter, defaultdict
-from pathlib import Path
+
+from sqlalchemy import Connection, case, func, insert, select, update
 
 from rail_data.paths import PROJECT_ROOT
-from shared.params import DEFAULT_PARAMS, REGION_PREF_CODES, classify_pref_region
+from rail_data.schema import (
+    GraphEdge,
+    NetworkNode,
+    OperationalEdge,
+    OperationalEdgeHasGraphEdge,
+    OperationalLine,
+    OperationalLineStop,
+    RailLine,
+    RailLineComponent,
+    Station,
+    StationAnchor,
+    StationComponent,
+    StationGroup,
+    ranked_station_anchors_cte,
+)
+from shared.params import DEFAULT_PARAMS, REGION_PREF_CODES
 
 EKIDATA_DIR = PROJECT_ROOT / "raw_data" / "駅データ.jp"
 LINE_CSV = EKIDATA_DIR / "line20260618free.csv"
@@ -188,7 +203,7 @@ def infer_operator_name(line_name: str, matched_ops: Counter[str]) -> str:
 
 
 def build_and_write_operational_network(
-    connection: sqlite3.Connection,
+    connection: Connection,
 ) -> dict[str, int]:
     """
     Construct and populate:
@@ -203,13 +218,17 @@ def build_and_write_operational_network(
             f"ekidata CSV ファイルが見つかりません: {EKIDATA_DIR}"
         )
 
-    cur = connection.cursor()
-
     # 1. Load N02 lines, station groups, primary anchors, network nodes, and graph edges
     n02_lines: dict[int, tuple[str, str, str, str, str]] = {}
     n02_line_stems: dict[int, tuple[frozenset[str], bool]] = {}
-    for lid, rtype, ptype, name, op in cur.execute(
-        "SELECT id, railway_type_code, provider_type_code, name, operator_name FROM rail_line"
+    for lid, rtype, ptype, name, op in connection.execute(
+        select(
+            RailLine.id,
+            RailLine.railway_type_code,
+            RailLine.provider_type_code,
+            RailLine.name,
+            RailLine.operator_name,
+        )
     ):
         norm_lname = normalize_name(name)
         n02_lines[lid] = (rtype, ptype, name, op, norm_lname)
@@ -218,31 +237,29 @@ def build_and_write_operational_network(
     n02_groups: dict[int, list[object]] = {}
     group_anchors: dict[int, list[int]] = defaultdict(list)
     anchor_info: dict[int, tuple[int, int, int, str, str, int, float, float, str]] = {}
-    for row in cur.execute(
-        """
-        WITH ranked_anchor AS (
-            SELECT
-                a.id AS anchor_id,
-                a.node_id,
-                sc.station_id,
-                ROW_NUMBER() OVER (
-                    PARTITION BY sc.station_id
-                    ORDER BY a.is_primary DESC, sc.component_no, a.anchor_no
-                ) AS rank_no
-            FROM station_anchor AS a
-            JOIN station_component AS sc ON sc.id = a.station_component_id
+    ranked_anchor = ranked_station_anchors_cte("ranked_anchor")
+    for row in connection.execute(
+        select(
+            ranked_anchor.c.anchor_id,
+            Station.id,
+            Station.group_id,
+            StationGroup.group_code,
+            StationGroup.display_name,
+            Station.name,
+            Station.line_id,
+            RailLine.name,
+            RailLine.operator_name,
+            ranked_anchor.c.node_id,
+            NetworkNode.lon,
+            NetworkNode.lat,
         )
-        SELECT
-            ra.anchor_id, s.id, s.group_id, g.group_code, g.display_name,
-            s.name, s.line_id, l.name, l.operator_name, ra.node_id, n.lon, n.lat
-        FROM ranked_anchor AS ra
-        JOIN station AS s ON s.id = ra.station_id
-        JOIN station_group AS g ON g.id = s.group_id
-        JOIN rail_line AS l ON l.id = s.line_id
-        JOIN network_node AS n ON n.id = ra.node_id
-        WHERE ra.rank_no = 1
-        ORDER BY ra.anchor_id
-        """
+        .select_from(ranked_anchor)
+        .join(Station, Station.id == ranked_anchor.c.station_id)
+        .join(StationGroup, StationGroup.id == Station.group_id)
+        .join(RailLine, RailLine.id == Station.line_id)
+        .join(NetworkNode, NetworkNode.id == ranked_anchor.c.node_id)
+        .where(ranked_anchor.c.rank_no == 1)
+        .order_by(ranked_anchor.c.anchor_id)
     ):
         aid, sid, gid, gcode, gname, sname, lid, lname, opname, nid, lon, lat = row
         anchor_info[aid] = (sid, gid, lid, lname, opname, nid, lon, lat, sname)
@@ -279,8 +296,14 @@ def build_and_write_operational_network(
         defaultdict(list)
     )
     nodes_by_op: dict[str, list[tuple[int, int, float, float, str]]] = defaultdict(list)
-    for nid, lid, lon, lat, ttype in cur.execute(
-        "SELECT id, line_id, lon, lat, topology_type FROM network_node"
+    for nid, lid, lon, lat, ttype in connection.execute(
+        select(
+            NetworkNode.id,
+            NetworkNode.line_id,
+            NetworkNode.lon,
+            NetworkNode.lat,
+            NetworkNode.topology_type,
+        )
     ):
         if lid not in n02_lines:
             continue
@@ -295,13 +318,20 @@ def build_and_write_operational_network(
     ge_adj: dict[int, list[tuple[int, float, int | None, int, int]]] = defaultdict(list)
     ge_distance: dict[int, float] = {}
     ge_line_id: dict[int, int] = {}
-    for ge_id, fn, tn, dm, dir_code, lid in cur.execute(
-        """
-        SELECT ge.id, ge.from_node_id, ge.to_node_id, ge.distance_m, ge.direction, rlc.line_id
-        FROM graph_edge AS ge
-        JOIN rail_line_component AS rlc ON rlc.id = ge.line_component_id
-        WHERE ge.edge_kind = 'rail'
-        """
+    for ge_id, fn, tn, dm, dir_code, lid in connection.execute(
+        select(
+            GraphEdge.id,
+            GraphEdge.from_node_id,
+            GraphEdge.to_node_id,
+            GraphEdge.distance_m,
+            GraphEdge.direction,
+            RailLineComponent.line_id,
+        )
+        .join(
+            RailLineComponent,
+            RailLineComponent.id == GraphEdge.line_component_id,
+        )
+        .where(GraphEdge.edge_kind == "rail")
     ):
         if lid not in n02_lines:
             continue
@@ -544,8 +574,7 @@ def build_and_write_operational_network(
                 for aid in group_anchors[gid]:
                     lid = anchor_info[aid][2]
                     tier = line_match_tier(lid, op_sig, preferred_op)
-                    if tier > max_tier:
-                        max_tier = tier
+                    max_tier = max(max_tier, tier)
                     raw.append((gid, aid, anchor_info[aid][5], tier, gd))
             out: list[tuple[int, int, int, float]] = []
             for gid, aid, nid, tier, gd in raw:
@@ -863,44 +892,108 @@ def build_and_write_operational_network(
             )
         )
 
-    connection.executemany(
-        "INSERT INTO operational_line VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        op_lines_rows,
-    )
-    connection.executemany(
-        "INSERT INTO operational_line_stop VALUES (?, ?, ?, ?, ?, ?, ?)",
-        op_stops_rows,
-    )
-    connection.executemany(
-        "INSERT INTO operational_edge VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        op_edges_rows,
-    )
-    connection.executemany(
-        "INSERT INTO operational_edge_has_graph_edge VALUES (?, ?, ?, ?, ?)",
-        op_edge_ge_rows,
-    )
-
-    tokyo_in = ", ".join(f"'{code}'" for code in REGION_PREF_CODES["tokyo"])
-    kinki_in = ", ".join(f"'{code}'" for code in REGION_PREF_CODES["kinki"])
-    connection.execute(
-        f"""
-        UPDATE station_group
-        SET region = (
-            SELECT MIN(
-                CASE
-                    WHEN ols.pref_code IN ({tokyo_in}) THEN 'tokyo'
-                    WHEN ols.pref_code IN ({kinki_in}) THEN 'kinki'
-                    ELSE NULL
-                END
-            )
-            FROM station AS s
-            JOIN station_component AS sc ON sc.station_id = s.id
-            JOIN station_anchor AS a ON a.station_component_id = sc.id
-            JOIN operational_line_stop AS ols ON ols.station_anchor_id = a.id
-            WHERE s.group_id = station_group.id
+    if op_lines_rows:
+        connection.execute(
+            insert(OperationalLine),
+            [
+                {
+                    "id": row[0],
+                    "line_code": row[1],
+                    "name": row[2],
+                    "operator_name": row[3],
+                    "line_color": row[4],
+                    "service_kind": row[5],
+                    "is_loop": row[6],
+                    "station_count": row[7],
+                    "total_distance_m": row[8],
+                }
+                for row in op_lines_rows
+            ],
         )
-        """
+    if op_stops_rows:
+        connection.execute(
+            insert(OperationalLineStop),
+            [
+                {
+                    "id": row[0],
+                    "operational_line_id": row[1],
+                    "stop_sequence": row[2],
+                    "station_anchor_id": row[3],
+                    "stop_name": row[4],
+                    "pref_code": row[5],
+                    "cumulative_distance_m": row[6],
+                }
+                for row in op_stops_rows
+            ],
+        )
+    if op_edges_rows:
+        connection.execute(
+            insert(OperationalEdge),
+            [
+                {
+                    "id": row[0],
+                    "operational_line_id": row[1],
+                    "sequence_no": row[2],
+                    "from_stop_id": row[3],
+                    "to_stop_id": row[4],
+                    "direction": row[5],
+                    "distance_m": row[6],
+                    "cost_s": row[7],
+                    "skipped_station_count": row[8],
+                }
+                for row in op_edges_rows
+            ],
+        )
+    if op_edge_ge_rows:
+        connection.execute(
+            insert(OperationalEdgeHasGraphEdge),
+            [
+                {
+                    "id": row[0],
+                    "operational_edge_id": row[1],
+                    "sequence_no": row[2],
+                    "graph_edge_id": row[3],
+                    "forward": row[4],
+                }
+                for row in op_edge_ge_rows
+            ],
+        )
+
+    region_subquery = (
+        select(
+            func.min(
+                case(
+                    (
+                        OperationalLineStop.pref_code.in_(
+                            REGION_PREF_CODES["tokyo"]
+                        ),
+                        "tokyo",
+                    ),
+                    (
+                        OperationalLineStop.pref_code.in_(
+                            REGION_PREF_CODES["kinki"]
+                        ),
+                        "kinki",
+                    ),
+                    else_=None,
+                )
+            )
+        )
+        .select_from(Station)
+        .join(StationComponent, StationComponent.station_id == Station.id)
+        .join(
+            StationAnchor,
+            StationAnchor.station_component_id == StationComponent.id,
+        )
+        .join(
+            OperationalLineStop,
+            OperationalLineStop.station_anchor_id == StationAnchor.id,
+        )
+        .where(Station.group_id == StationGroup.id)
+        .correlate(StationGroup)
+        .scalar_subquery()
     )
+    connection.execute(update(StationGroup).values(region=region_subquery))
 
     return {
         "operational_line": len(op_lines_rows),

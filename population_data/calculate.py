@@ -17,16 +17,24 @@ from __future__ import annotations
 
 import argparse
 import math
-import sqlite3
 import time
 from collections import defaultdict
 from pathlib import Path
 
 from pyproj import Geod
+from sqlalchemy import Connection, bindparam, func, inspect, select, update
 
+from population_data.schema import PopulationMesh
 from rail_data.paths import POPULATION_DB_PATH, PROJECT_ROOT
+from rail_data.schema import (
+    NetworkNode,
+    Station,
+    StationComponent,
+    StationGroup,
+    ranked_station_anchors_cte,
+)
 from shared.console import print_dim, print_done, print_section, print_task_header
-
+from shared.db import AddColumn, create_sqlite_engine
 
 DEFAULT_RAIL_DB = PROJECT_ROOT / "rail_network.sqlite"
 DEFAULT_MAX_RADIUS_M = 3000.0
@@ -36,79 +44,74 @@ SPATIAL_CELL_DEG = 0.02
 GEOD = Geod(ellps="GRS80")
 
 
-def ensure_surrounding_population_columns(connection: sqlite3.Connection) -> None:
+def ensure_surrounding_population_columns(connection: Connection) -> None:
     """Ensure midpoint_lon, midpoint_lat, and surrounding_population columns exist."""
     columns = {
-        row[1] for row in connection.execute("PRAGMA table_info(station_group)")
+        col["name"] for col in inspect(connection).get_columns("station_group")
     }
+    sg_table = StationGroup.__table__
     if "midpoint_lon" not in columns:
-        connection.execute("ALTER TABLE station_group ADD COLUMN midpoint_lon REAL")
+        connection.execute(AddColumn(sg_table.c.midpoint_lon))
     if "midpoint_lat" not in columns:
-        connection.execute("ALTER TABLE station_group ADD COLUMN midpoint_lat REAL")
+        connection.execute(AddColumn(sg_table.c.midpoint_lat))
     if "surrounding_population" not in columns:
         connection.execute(
-            """
-            ALTER TABLE station_group
-            ADD COLUMN surrounding_population REAL
-            CHECK(surrounding_population IS NULL OR surrounding_population >= 0)
-            """
+            AddColumn(
+                sg_table.c.surrounding_population,
+                check=StationGroup.surrounding_population.is_(None)
+                | (StationGroup.surrounding_population >= 0),
+            )
         )
     connection.commit()
 
 
 def load_station_group_centroids(
-    connection: sqlite3.Connection,
+    connection: Connection,
 ) -> list[tuple[int, str, float, float]]:
     """Return (group_id, display_name, lon, lat) for every station_group.
 
     Uses the mean coordinate of each group's primary station_anchors, falling
     back to station_component midpoints when a group has no matched anchor.
     """
-    rows = connection.execute(
-        """
-        WITH ranked_anchor AS (
-            SELECT
-                a.node_id,
-                sc.station_id,
-                ROW_NUMBER() OVER (
-                    PARTITION BY sc.station_id
-                    ORDER BY a.is_primary DESC, sc.component_no, a.anchor_no
-                ) AS rank_no
-            FROM station_anchor AS a
-            JOIN station_component AS sc ON sc.id = a.station_component_id
-        ),
-        anchor_coords AS (
-            SELECT
-                s.group_id,
-                AVG(n.lon) AS lon,
-                AVG(n.lat) AS lat
-            FROM ranked_anchor AS ra
-            JOIN station AS s ON s.id = ra.station_id
-            JOIN network_node AS n ON n.id = ra.node_id
-            WHERE ra.rank_no = 1
-            GROUP BY s.group_id
-        ),
-        fallback_coords AS (
-            SELECT
-                s.group_id,
-                AVG(sc.midpoint_lon) AS lon,
-                AVG(sc.midpoint_lat) AS lat
-            FROM station AS s
-            JOIN station_component AS sc ON sc.station_id = s.id
-            WHERE sc.midpoint_lon IS NOT NULL AND sc.midpoint_lat IS NOT NULL
-            GROUP BY s.group_id
+    ranked_anchor = ranked_station_anchors_cte("ranked_anchor")
+    anchor_coords = (
+        select(
+            Station.group_id,
+            func.avg(NetworkNode.lon).label("lon"),
+            func.avg(NetworkNode.lat).label("lat"),
         )
-        SELECT
-            sg.id,
-            sg.display_name,
-            COALESCE(ac.lon, fc.lon) AS lon,
-            COALESCE(ac.lat, fc.lat) AS lat
-        FROM station_group AS sg
-        LEFT JOIN anchor_coords AS ac ON ac.group_id = sg.id
-        LEFT JOIN fallback_coords AS fc ON fc.group_id = sg.id
-        ORDER BY sg.id
-        """
-    ).fetchall()
+        .select_from(ranked_anchor)
+        .join(Station, Station.id == ranked_anchor.c.station_id)
+        .join(NetworkNode, NetworkNode.id == ranked_anchor.c.node_id)
+        .where(ranked_anchor.c.rank_no == 1)
+        .group_by(Station.group_id)
+        .cte("anchor_coords")
+    )
+    fallback_coords = (
+        select(
+            Station.group_id,
+            func.avg(StationComponent.midpoint_lon).label("lon"),
+            func.avg(StationComponent.midpoint_lat).label("lat"),
+        )
+        .join(StationComponent, StationComponent.station_id == Station.id)
+        .where(
+            StationComponent.midpoint_lon.is_not(None),
+            StationComponent.midpoint_lat.is_not(None),
+        )
+        .group_by(Station.group_id)
+        .cte("fallback_coords")
+    )
+    rows = connection.execute(
+        select(
+            StationGroup.id,
+            StationGroup.display_name,
+            func.coalesce(anchor_coords.c.lon, fallback_coords.c.lon).label("lon"),
+            func.coalesce(anchor_coords.c.lat, fallback_coords.c.lat).label("lat"),
+        )
+        .outerjoin(anchor_coords, anchor_coords.c.group_id == StationGroup.id)
+        .outerjoin(fallback_coords, fallback_coords.c.group_id == StationGroup.id)
+        .order_by(StationGroup.id)
+    ).all()
 
     centroids: list[tuple[int, str, float, float]] = []
     for group_id, display_name, lon, lat in rows:
@@ -126,22 +129,27 @@ def load_population_grid(
     """Load 250 m population mesh centroids into a uniform degree spatial grid."""
     grid: dict[tuple[int, int], list[tuple[float, float, int]]] = defaultdict(list)
     count = 0
-    with sqlite3.connect(f"{population_db.resolve().as_uri()}?mode=ro", uri=True) as con:
-        for west, south, east, north, pop in con.execute(
-            """
-            SELECT west_lon, south_lat, east_lon, north_lat, population
-            FROM population_mesh
-            WHERE population > 0
-            """
-        ):
-            mlon = (west + east) * 0.5
-            mlat = (south + north) * 0.5
-            cell = (
-                math.floor(mlon / SPATIAL_CELL_DEG),
-                math.floor(mlat / SPATIAL_CELL_DEG),
-            )
-            grid[cell].append((mlon, mlat, int(pop)))
-            count += 1
+    engine = create_sqlite_engine(population_db, readonly=True)
+    try:
+        with engine.connect() as con:
+            stmt = select(
+                PopulationMesh.west_lon,
+                PopulationMesh.south_lat,
+                PopulationMesh.east_lon,
+                PopulationMesh.north_lat,
+                PopulationMesh.population,
+            ).where(PopulationMesh.population > 0)
+            for west, south, east, north, pop in con.execute(stmt):
+                mlon = (west + east) * 0.5
+                mlat = (south + north) * 0.5
+                cell = (
+                    math.floor(mlon / SPATIAL_CELL_DEG),
+                    math.floor(mlat / SPATIAL_CELL_DEG),
+                )
+                grid[cell].append((mlon, mlat, int(pop)))
+                count += 1
+    finally:
+        engine.dispose()
     return grid, count
 
 
@@ -237,46 +245,70 @@ def calculate_and_update_surrounding_population(
     mesh_grid, mesh_count = load_population_grid(pop_path)
     print(f"  人口メッシュ読込: {mesh_count:,} 件 ({time.time() - t0:.2f}s)")
 
-    with sqlite3.connect(rail_path) as con:
-        ensure_surrounding_population_columns(con)
-        centroids = load_station_group_centroids(con)
-        con.executemany(
-            """
-            UPDATE station_group
-            SET midpoint_lon = ?, midpoint_lat = ?
-            WHERE id = ?
-            """,
-            [(round(lon, 8), round(lat, 8), gid) for gid, _name, lon, lat in centroids],
-        )
-        con.commit()
-        print_section(f"駅グループ中点保存・周辺人口算出 ({len(centroids):,} 組)")
-        t1 = time.time()
-        pop_by_group = calculate_group_surrounding_populations(
-            centroids,
-            mesh_grid,
-            max_radius_m=max_radius_m,
-            decay_scale_m=decay_scale_m,
-            decay_model=decay_model,
-        )
+    engine = create_sqlite_engine(rail_path, foreign_keys=True)
+    try:
+        with engine.connect() as con:
+            ensure_surrounding_population_columns(con)
+            centroids = load_station_group_centroids(con)
+            if centroids:
+                con.execute(
+                    update(StationGroup)
+                    .where(StationGroup.id == bindparam("b_id"))
+                    .values(
+                        midpoint_lon=bindparam("midpoint_lon"),
+                        midpoint_lat=bindparam("midpoint_lat"),
+                    ),
+                    [
+                        {
+                            "b_id": gid,
+                            "midpoint_lon": round(lon, 8),
+                            "midpoint_lat": round(lat, 8),
+                        }
+                        for gid, _name, lon, lat in centroids
+                    ],
+                )
+            con.commit()
 
-        con.executemany(
-            "UPDATE station_group SET surrounding_population = ? WHERE id = ?",
-            [(val, gid) for gid, val in pop_by_group.items()],
-        )
-        con.commit()
+            print_section(f"駅グループ中点保存・周辺人口算出 ({len(centroids):,} 組)")
+            t1 = time.time()
+            pop_by_group = calculate_group_surrounding_populations(
+                centroids,
+                mesh_grid,
+                max_radius_m=max_radius_m,
+                decay_scale_m=decay_scale_m,
+                decay_model=decay_model,
+            )
 
-        top5 = con.execute(
-            """
-            SELECT display_name, group_code, surrounding_population, passengers
-            FROM station_group
-            ORDER BY surrounding_population DESC
-            LIMIT 5
-            """
-        ).fetchall()
-        print_dim(
-            "  上位5駅グループ: "
-            + " / ".join(f"{name}({spop:,.0f})" for name, _gc, spop, _pax in top5)
-        )
+            if pop_by_group:
+                con.execute(
+                    update(StationGroup)
+                    .where(StationGroup.id == bindparam("b_id"))
+                    .values(
+                        surrounding_population=bindparam("surrounding_population")
+                    ),
+                    [
+                        {"b_id": gid, "surrounding_population": val}
+                        for gid, val in pop_by_group.items()
+                    ],
+                )
+            con.commit()
+
+            top5 = con.execute(
+                select(
+                    StationGroup.display_name,
+                    StationGroup.group_code,
+                    StationGroup.surrounding_population,
+                    StationGroup.passengers,
+                )
+                .order_by(StationGroup.surrounding_population.desc())
+                .limit(5)
+            ).all()
+            print_dim(
+                "  上位5駅グループ: "
+                + " / ".join(f"{name}({spop:,.0f})" for name, _gc, spop, _pax in top5)
+            )
+    finally:
+        engine.dispose()
 
     print_done(f"周辺人口更新完了: {len(centroids):,} 組 ({time.time() - t1:.2f}s / 合計 {time.time() - t0:.2f}s)")
     return pop_by_group

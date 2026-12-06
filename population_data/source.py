@@ -10,7 +10,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-
 STATS_ID = "T001142"
 POPULATION_FIELD = "T001142001"
 EXPECTED_PREFIX = f"tbl{STATS_ID}Q"

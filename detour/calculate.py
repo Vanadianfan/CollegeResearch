@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import heapq
-import sqlite3
 import time
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
+
+from sqlalchemy import Connection, Index
+from sqlalchemy.dialects.sqlite import INTEGER, REAL
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from shared.console import (
     clear_progress,
@@ -16,26 +20,33 @@ from shared.console import (
     print_task_header,
     render_progress,
 )
+from shared.db import create_sqlite_engine
 from shared.pathfinding import RailwayGraph
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = PROJECT_ROOT / "rail_network.sqlite"
 
 
-def ensure_shortest_path_table(connection: sqlite3.Connection) -> None:
+class DetourBase(DeclarativeBase):
+    """Declarative base for detour preprocessing tables."""
+
+
+class StationShortestPath(DetourBase):
+    __tablename__ = "station_shortest_path"
+
+    from_station_id: Mapped[int] = mapped_column(INTEGER, primary_key=True)
+    to_station_id: Mapped[int] = mapped_column(INTEGER, primary_key=True)
+    cost_s: Mapped[float] = mapped_column(REAL, nullable=False)
+
+    __table_args__ = (
+        Index("idx_station_shortest_path_from", from_station_id),
+        Index("idx_station_shortest_path_to", to_station_id),
+    )
+
+
+def ensure_shortest_path_table(connection: Connection) -> None:
     """全駅間の最短経路コストを保持する station_shortest_path テーブルを生成する。"""
-    connection.executescript("""
-        CREATE TABLE IF NOT EXISTS station_shortest_path (
-            from_station_id INTEGER NOT NULL,
-            to_station_id INTEGER NOT NULL,
-            cost_s REAL NOT NULL,
-            PRIMARY KEY (from_station_id, to_station_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_station_shortest_path_from
-            ON station_shortest_path(from_station_id);
-        CREATE INDEX IF NOT EXISTS idx_station_shortest_path_to
-            ON station_shortest_path(to_station_id);
-    """)
+    DetourBase.metadata.create_all(connection)
     connection.commit()
 
 
@@ -55,71 +66,84 @@ def calculate_all_shortest_paths(
         f"{db_file.name} / region={region or 'all'}",
     )
 
-    with sqlite3.connect(db_file) as con:
-        ensure_shortest_path_table(con)
-        graph = RailwayGraph(con, region=region)
+    upsert_stmt = sqlite_insert(StationShortestPath)
+    upsert_stmt = upsert_stmt.on_conflict_do_update(
+        index_elements=[
+            StationShortestPath.from_station_id,
+            StationShortestPath.to_station_id,
+        ],
+        set_={"cost_s": upsert_stmt.excluded.cost_s},
+    )
 
-        all_nodes = list(graph.adj.keys())
-        if source_station_ids is not None:
-            sources = [s for s in source_station_ids if s in graph.adj]
-        else:
-            sources = all_nodes
+    engine = create_sqlite_engine(db_file)
+    try:
+        with engine.connect() as con:
+            ensure_shortest_path_table(con)
+            graph = RailwayGraph(con, region=region)
 
-        if limit is not None:
-            sources = sources[:limit]
+            all_nodes = list(graph.adj.keys())
+            if source_station_ids is not None:
+                sources = [s for s in source_station_ids if s in graph.adj]
+            else:
+                sources = all_nodes
 
-        total_sources = len(sources)
-        print_dim(f"  対象出発ノード: {total_sources:,} 件")
+            if limit is not None:
+                sources = sources[:limit]
 
-        inserted_count = 0
-        batch: list[tuple[int, int, float]] = []
-        start_time = time.time()
-        report_interval = max(1, total_sources // 20)
+            total_sources = len(sources)
+            print_dim(f"  対象出発ノード: {total_sources:,} 件")
 
-        for idx, s in enumerate(sources):
-            if idx > 0 and idx % report_interval == 0:
-                elapsed = time.time() - start_time
-                if elapsed >= 2.0:
-                    render_progress(idx, total_sources, elapsed)
+            inserted_count = 0
+            batch: list[dict[str, object]] = []
+            start_time = time.time()
+            report_interval = max(1, total_sources // 20)
 
-            # Single-source Dijkstra
-            dist: dict[int, float] = {s: 0.0}
-            heap: list[tuple[float, int]] = [(0.0, s)]
-            while heap:
-                d, u = heapq.heappop(heap)
-                if d > dist.get(u, float("inf")):
-                    continue
-                for v, cost, _, _ in graph.adj.get(u, ()):
-                    alt = d + cost
-                    if alt < dist.get(v, float("inf")):
-                        dist[v] = alt
-                        heapq.heappush(heap, (alt, v))
+            for idx, s in enumerate(sources):
+                if idx > 0 and idx % report_interval == 0:
+                    elapsed = time.time() - start_time
+                    if elapsed >= 2.0:
+                        render_progress(idx, total_sources, elapsed)
 
-            for target, cost in dist.items():
-                batch.append((s, target, round(cost, 2)))
+                # Single-source Dijkstra
+                dist: dict[int, float] = {s: 0.0}
+                heap: list[tuple[float, int]] = [(0.0, s)]
+                while heap:
+                    d, u = heapq.heappop(heap)
+                    if d > dist.get(u, float("inf")):
+                        continue
+                    for v, cost, _, _ in graph.adj.get(u, ()):
+                        alt = d + cost
+                        if alt < dist.get(v, float("inf")):
+                            dist[v] = alt
+                            heapq.heappush(heap, (alt, v))
 
-            if len(batch) >= batch_size:
-                con.executemany("""
-                    INSERT OR REPLACE INTO station_shortest_path (from_station_id, to_station_id, cost_s)
-                    VALUES (?, ?, ?)
-                """, batch)
+                for target, cost in dist.items():
+                    batch.append(
+                        {
+                            "from_station_id": s,
+                            "to_station_id": target,
+                            "cost_s": round(cost, 2),
+                        }
+                    )
+
+                if len(batch) >= batch_size:
+                    con.execute(upsert_stmt, batch)
+                    con.commit()
+                    inserted_count += len(batch)
+                    batch.clear()
+
+            if batch:
+                con.execute(upsert_stmt, batch)
                 con.commit()
                 inserted_count += len(batch)
                 batch.clear()
 
-        if batch:
-            con.executemany("""
-                INSERT OR REPLACE INTO station_shortest_path (from_station_id, to_station_id, cost_s)
-                VALUES (?, ?, ?)
-            """, batch)
-            con.commit()
-            inserted_count += len(batch)
-            batch.clear()
-
-        clear_progress()
-        total_time = time.time() - start_time
-        print_done(f"最短経路コスト保存完了: {inserted_count:,} 件 ({total_time:.2f}s)")
-        return inserted_count
+            clear_progress()
+            total_time = time.time() - start_time
+            print_done(f"最短経路コスト保存完了: {inserted_count:,} 件 ({total_time:.2f}s)")
+            return inserted_count
+    finally:
+        engine.dispose()
 
 
 def parse_args() -> argparse.Namespace:

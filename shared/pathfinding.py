@@ -3,8 +3,20 @@
 from __future__ import annotations
 
 import heapq
-import sqlite3
 from typing import Any
+
+from sqlalchemy import Connection, inspect, select
+from sqlalchemy.orm import aliased
+
+from rail_data.schema.models import (
+    OperationalEdge,
+    OperationalLineStop,
+    RailLine,
+    RailLineComponent,
+    StationAnchor,
+    StationComponent,
+    StationConnection,
+)
 
 from .params import DEFAULT_PARAMS, REGION_PREF_CODES, NetworkParams
 from .transfer import (
@@ -31,7 +43,7 @@ class RailwayGraph:
 
     def __init__(
         self,
-        connection: sqlite3.Connection,
+        connection: Connection,
         params: NetworkParams = DEFAULT_PARAMS,
         region: str | None = None,
         use_operational: bool = True,
@@ -47,77 +59,82 @@ class RailwayGraph:
     def _add_edge(self, u: int, v: int, cost_s: float, edge_repr: Any, edge_kind: str):
         self.adj.setdefault(u, []).append((v, cost_s, edge_repr, edge_kind))
 
-    def _build_graph(self, connection: sqlite3.Connection):
-        cur = connection.cursor()
-        has_operational = (
-            self.use_operational
-            and cur.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operational_edge'"
-            ).fetchone()
-            is not None
+    def _build_graph(self, connection: Connection):
+        has_operational = self.use_operational and inspect(connection).has_table(
+            "operational_edge"
         )
 
         if has_operational:
-            where_clause = ""
-            sql_params: tuple[object, ...] = ()
+            s_from = aliased(OperationalLineStop, name="s_from")
+            s_to = aliased(OperationalLineStop, name="s_to")
+            stmt = (
+                select(
+                    OperationalEdge.id,
+                    OperationalEdge.from_stop_id,
+                    OperationalEdge.to_stop_id,
+                    OperationalEdge.distance_m,
+                )
+                .join(s_from, s_from.id == OperationalEdge.from_stop_id)
+                .join(s_to, s_to.id == OperationalEdge.to_stop_id)
+                .where(OperationalEdge.direction == "forward")
+            )
             if self.region is not None:
                 pref_codes = REGION_PREF_CODES[self.region]
-                placeholders = ", ".join("?" for _ in pref_codes)
-                where_clause = (
-                    f"AND s_from.pref_code IN ({placeholders}) "
-                    f"AND s_to.pref_code IN ({placeholders})"
+                stmt = stmt.where(
+                    s_from.pref_code.in_(pref_codes),
+                    s_to.pref_code.in_(pref_codes),
                 )
-                sql_params = (*pref_codes, *pref_codes)
 
-            cur.execute(
-                f"""
-                SELECT oe.id, oe.from_stop_id, oe.to_stop_id, oe.distance_m
-                FROM operational_edge AS oe
-                JOIN operational_line_stop AS s_from ON s_from.id = oe.from_stop_id
-                JOIN operational_line_stop AS s_to ON s_to.id = oe.to_stop_id
-                WHERE oe.direction = 'forward' {where_clause}
-                """,
-                sql_params,
-            )
-            for edge_id, s_from, s_to, dist_m in cur.fetchall():
-                if s_from != s_to:
+            for edge_id, stop_from, stop_to, dist_m in connection.execute(stmt):
+                if stop_from != stop_to:
                     time_cost_s = (
                         dist_m / self.params.train_speed_mps
                     ) + self.params.train_stop_penalty_s
-                    self._add_edge(s_from, s_to, time_cost_s, edge_id, "rail")
+                    self._add_edge(stop_from, stop_to, time_cost_s, edge_id, "rail")
 
             station_coords = get_all_operational_stop_coordinates(
                 connection, region=self.region
             )
         else:
             # 傳統 N02 station_connection 模式
-            anchor_to_station: dict[int, int] = {}
-            cur.execute("""
-                SELECT a.id, sc.station_id
-                FROM station_anchor AS a
-                JOIN station_component AS sc ON sc.id = a.station_component_id
-            """)
-            for a_id, s_id in cur.fetchall():
-                anchor_to_station[a_id] = s_id
+            anchor_to_station: dict[int, int] = {
+                a_id: s_id
+                for a_id, s_id in connection.execute(
+                    select(StationAnchor.id, StationComponent.station_id).join(
+                        StationComponent,
+                        StationComponent.id == StationAnchor.station_component_id,
+                    )
+                )
+            }
 
-            cur.execute("""
-                SELECT sc.id, sc.from_anchor_id, sc.to_anchor_id, sc.distance_m, rl.provider_type_code
-                FROM station_connection AS sc
-                JOIN rail_line_component AS rlc ON rlc.id = sc.line_component_id
-                JOIN rail_line AS rl ON rl.id = rlc.line_id
-                WHERE sc.direction = 'forward'
-            """)
-            for conn_id, from_a, to_a, dist_m, provider_type_code in cur.fetchall():
-                s_from = anchor_to_station.get(from_a)
-                s_to = anchor_to_station.get(to_a)
-                if s_from is not None and s_to is not None and s_from != s_to:
+            conn_stmt = (
+                select(
+                    StationConnection.id,
+                    StationConnection.from_anchor_id,
+                    StationConnection.to_anchor_id,
+                    StationConnection.distance_m,
+                    RailLine.provider_type_code,
+                )
+                .join(
+                    RailLineComponent,
+                    RailLineComponent.id == StationConnection.line_component_id,
+                )
+                .join(RailLine, RailLine.id == RailLineComponent.line_id)
+                .where(StationConnection.direction == "forward")
+            )
+            for conn_id, from_a, to_a, dist_m, provider_type_code in connection.execute(
+                conn_stmt
+            ):
+                s_from_id = anchor_to_station.get(from_a)
+                s_to_id = anchor_to_station.get(to_a)
+                if s_from_id is not None and s_to_id is not None and s_from_id != s_to_id:
                     speed_mps = (
                         self.params.shinkansen_speed_mps
                         if provider_type_code == "1"
                         else self.params.train_speed_mps
                     )
                     time_cost_s = (dist_m / speed_mps) + self.params.train_stop_penalty_s
-                    self._add_edge(s_from, s_to, time_cost_s, conn_id, "rail")
+                    self._add_edge(s_from_id, s_to_id, time_cost_s, conn_id, "rail")
 
             station_coords = get_all_station_coordinates(connection)
 

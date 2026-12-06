@@ -2,14 +2,50 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import (
+    Connection,
+    and_,
+    bindparam,
+    case,
+    cast,
+    exists,
+    func,
+    inspect,
+    literal,
+    null,
+    or_,
+    select,
+    union_all,
+)
+from sqlalchemy.dialects.sqlite import TEXT
+from sqlalchemy.orm import aliased
+
 from rail_data.paths import PROJECT_ROOT
-from rail_data.schema import REQUIRED_TABLES, SCHEMA_VERSION
+from rail_data.schema import (
+    REQUIRED_TABLES,
+    SCHEMA_VERSION,
+    AtomicSegment,
+    GraphEdge,
+    GraphEdgeHasAtomicSegment,
+    NetworkNode,
+    OperationalEdge,
+    OperationalEdgeHasGraphEdge,
+    OperationalLine,
+    OperationalLineStop,
+    RailLine,
+    Station,
+    StationAnchor,
+    StationComponent,
+    StationConnection,
+    StationConnectionHasGraphEdge,
+    StationGroup,
+    ranked_station_anchors_cte,
+)
 from shared.console import (
     print_dim,
     print_done,
@@ -18,6 +54,11 @@ from shared.console import (
     print_section,
     print_task_header,
     print_warn,
+)
+from shared.db import (
+    check_foreign_keys,
+    create_sqlite_engine,
+    get_user_version,
 )
 from shared.params import classify_pref_region
 
@@ -74,18 +115,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def table_names(connection: sqlite3.Connection) -> set[str]:
-    return {
-        row[0]
-        for row in connection.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
-        )
-    }
+def table_names(connection: Connection) -> set[str]:
+    inspector = inspect(connection)
+    return set(inspector.get_table_names()) | set(inspector.get_view_names())
 
 
-def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
+def validate_database(connection: Connection) -> list[CheckResult]:
     results: list[CheckResult] = []
-    schema_version = connection.execute("PRAGMA user_version").fetchone()[0]
+    schema_version = get_user_version(connection)
     if schema_version != SCHEMA_VERSION:
         return [
             CheckResult(
@@ -101,9 +138,8 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
                 "ERROR", f"必要なテーブルが不足しています: {', '.join(missing)}"
             )
         ]
-    station_columns = {
-        row[1] for row in connection.execute("PRAGMA table_info(station)")
-    }
+    inspector = inspect(connection)
+    station_columns = {col["name"] for col in inspector.get_columns("station")}
     if "source_id" not in station_columns:
         return [
             CheckResult(
@@ -112,7 +148,7 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
             )
         ]
     group_columns = {
-        row[1] for row in connection.execute("PRAGMA table_info(station_group)")
+        col["name"] for col in inspector.get_columns("station_group")
     }
     if "passengers" not in group_columns:
         return [
@@ -122,7 +158,7 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
             )
         ]
 
-    foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
+    foreign_keys = check_foreign_keys(connection)
     if foreign_keys:
         results.append(
             CheckResult(
@@ -133,9 +169,14 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
     else:
         results.append(CheckResult("OK", "外部キー整合性検証正常"))
 
-    blank_source_ids = connection.execute(
-        "SELECT COUNT(*) FROM station WHERE TRIM(source_id) = ''"
-    ).fetchone()[0]
+    blank_source_ids = int(
+        connection.scalar(
+            select(func.count())
+            .select_from(Station)
+            .where(func.trim(Station.source_id) == "")
+        )
+        or 0
+    )
     results.append(
         CheckResult(
             "ERROR" if blank_source_ids else "OK",
@@ -145,13 +186,19 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    invalid_coords = connection.execute(
-        """
-        SELECT COUNT(*) FROM network_node
-        WHERE lon NOT BETWEEN -180.0 AND 180.0
-           OR lat NOT BETWEEN -90.0 AND 90.0
-        """
-    ).fetchone()[0]
+    invalid_coords = int(
+        connection.scalar(
+            select(func.count())
+            .select_from(NetworkNode)
+            .where(
+                or_(
+                    ~NetworkNode.lon.between(-180.0, 180.0),
+                    ~NetworkNode.lat.between(-90.0, 90.0),
+                )
+            )
+        )
+        or 0
+    )
     results.append(
         CheckResult(
             "ERROR" if invalid_coords else "OK",
@@ -161,22 +208,25 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    edge_distance_errors = connection.execute(
-        """
-        SELECT COUNT(*)
-        FROM (
-            SELECT ge.id
-            FROM graph_edge AS ge
-            LEFT JOIN graph_edge_has_atomic_segment AS relation
-                ON relation.graph_edge_id = ge.id
-            LEFT JOIN atomic_segment AS s
-                ON s.id = relation.atomic_segment_id
-            WHERE ge.edge_kind = 'rail'
-            GROUP BY ge.id
-            HAVING ABS(ge.distance_m - COALESCE(SUM(s.length_m), 0.0)) > 0.001
+    segment_sum = func.coalesce(func.sum(AtomicSegment.length_m), 0.0)
+    edge_dist_subq = (
+        select(GraphEdge.id)
+        .outerjoin(
+            GraphEdgeHasAtomicSegment,
+            GraphEdgeHasAtomicSegment.graph_edge_id == GraphEdge.id,
         )
-        """
-    ).fetchone()[0]
+        .outerjoin(
+            AtomicSegment,
+            AtomicSegment.id == GraphEdgeHasAtomicSegment.atomic_segment_id,
+        )
+        .where(GraphEdge.edge_kind == "rail")
+        .group_by(GraphEdge.id)
+        .having(func.abs(GraphEdge.distance_m - segment_sum) > 0.001)
+        .subquery()
+    )
+    edge_distance_errors = int(
+        connection.scalar(select(func.count()).select_from(edge_dist_subq)) or 0
+    )
     results.append(
         CheckResult(
             "ERROR" if edge_distance_errors else "OK",
@@ -196,15 +246,24 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    connection_distance_errors = connection.execute(
-        """
-        SELECT COUNT(*) FROM station_connection
-        WHERE ABS(
-            distance_m -
-            (from_station_offset_m + gap_length_m + to_station_offset_m)
-        ) > 0.001
-        """
-    ).fetchone()[0]
+    expected_conn_distance = (
+        StationConnection.from_station_offset_m
+        + StationConnection.gap_length_m
+        + StationConnection.to_station_offset_m
+    )
+    connection_distance_errors = int(
+        connection.scalar(
+            select(func.count())
+            .select_from(StationConnection)
+            .where(
+                func.abs(
+                    StationConnection.distance_m - expected_conn_distance
+                )
+                > 0.001
+            )
+        )
+        or 0
+    )
     results.append(
         CheckResult(
             "ERROR" if connection_distance_errors else "OK",
@@ -225,15 +284,29 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
     )
 
     if schema_version >= 5:
-        forbidden_directions = connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM station_connection_has_graph_edge AS relation
-            JOIN graph_edge AS ge ON ge.id = relation.graph_edge_id
-            WHERE (ge.direction = 'forward' AND relation.forward = 0)
-               OR (ge.direction = 'backward' AND relation.forward = 1)
-            """
-        ).fetchone()[0]
+        forbidden_directions = int(
+            connection.scalar(
+                select(func.count())
+                .select_from(StationConnectionHasGraphEdge)
+                .join(
+                    GraphEdge,
+                    GraphEdge.id == StationConnectionHasGraphEdge.graph_edge_id,
+                )
+                .where(
+                    or_(
+                        and_(
+                            GraphEdge.direction == "forward",
+                            StationConnectionHasGraphEdge.forward == 0,
+                        ),
+                        and_(
+                            GraphEdge.direction == "backward",
+                            StationConnectionHasGraphEdge.forward == 1,
+                        ),
+                    )
+                )
+            )
+            or 0
+        )
         results.append(
             CheckResult(
                 "ERROR" if forbidden_directions else "OK",
@@ -243,21 +316,32 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
             )
         )
 
-        invalid_connection_directions = connection.execute(
-            "SELECT COUNT(*) FROM station_connection WHERE direction <> 'forward'"
-        ).fetchone()[0]
-        missing_reverse_connections = connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM station_connection AS c
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM station_connection AS reverse
-                WHERE reverse.from_anchor_id = c.to_anchor_id
-                  AND reverse.to_anchor_id = c.from_anchor_id
+        invalid_connection_directions = int(
+            connection.scalar(
+                select(func.count())
+                .select_from(StationConnection)
+                .where(StationConnection.direction != "forward")
             )
-            """
-        ).fetchone()[0]
+            or 0
+        )
+        reverse_conn = aliased(StationConnection, name="reverse")
+        missing_reverse_connections = int(
+            connection.scalar(
+                select(func.count())
+                .select_from(StationConnection)
+                .where(
+                    ~exists(
+                        select(literal(1)).where(
+                            reverse_conn.from_anchor_id
+                            == StationConnection.to_anchor_id,
+                            reverse_conn.to_anchor_id
+                            == StationConnection.from_anchor_id,
+                        )
+                    )
+                )
+            )
+            or 0
+        )
         directional_errors = invalid_connection_directions + missing_reverse_connections
         results.append(
             CheckResult(
@@ -270,34 +354,54 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
             )
         )
 
-    internal_station_rows = connection.execute(
-        """
-        WITH reached_nodes AS (
-            SELECT
-                c.id AS connection_id,
-                relation.sequence_no,
-                MAX(relation.sequence_no) OVER (
-                    PARTITION BY relation.station_connection_id
-                ) AS final_sequence_no,
-                CASE
-                    WHEN relation.forward = 1 THEN ge.to_node_id
-                    ELSE ge.from_node_id
-                END AS reached_node_id,
-                c.from_anchor_id,
-                c.to_anchor_id
-            FROM station_connection AS c
-            JOIN station_connection_has_graph_edge AS relation
-                ON relation.station_connection_id = c.id
-            JOIN graph_edge AS ge ON ge.id = relation.graph_edge_id
+    reached_nodes = (
+        select(
+            StationConnection.id.label("connection_id"),
+            StationConnectionHasGraphEdge.sequence_no,
+            func.max(StationConnectionHasGraphEdge.sequence_no)
+            .over(
+                partition_by=StationConnectionHasGraphEdge.station_connection_id
+            )
+            .label("final_sequence_no"),
+            case(
+                (
+                    StationConnectionHasGraphEdge.forward == 1,
+                    GraphEdge.to_node_id,
+                ),
+                else_=GraphEdge.from_node_id,
+            ).label("reached_node_id"),
+            StationConnection.from_anchor_id,
+            StationConnection.to_anchor_id,
         )
-        SELECT reached.connection_id, reached.reached_node_id, anchor.id
-        FROM reached_nodes AS reached
-        JOIN station_anchor AS anchor ON anchor.node_id = reached.reached_node_id
-        WHERE reached.sequence_no < reached.final_sequence_no
-          AND anchor.id NOT IN (reached.from_anchor_id, reached.to_anchor_id)
-        ORDER BY reached.connection_id, reached.sequence_no
-        """
-    ).fetchall()
+        .join(
+            StationConnectionHasGraphEdge,
+            StationConnectionHasGraphEdge.station_connection_id
+            == StationConnection.id,
+        )
+        .join(
+            GraphEdge,
+            GraphEdge.id == StationConnectionHasGraphEdge.graph_edge_id,
+        )
+        .cte("reached_nodes")
+    )
+    internal_station_rows = connection.execute(
+        select(
+            reached_nodes.c.connection_id,
+            reached_nodes.c.reached_node_id,
+            StationAnchor.id,
+        )
+        .join(
+            StationAnchor,
+            StationAnchor.node_id == reached_nodes.c.reached_node_id,
+        )
+        .where(
+            reached_nodes.c.sequence_no < reached_nodes.c.final_sequence_no,
+            StationAnchor.id.not_in(
+                (reached_nodes.c.from_anchor_id, reached_nodes.c.to_anchor_id)
+            ),
+        )
+        .order_by(reached_nodes.c.connection_id, reached_nodes.c.sequence_no)
+    ).all()
     results.append(
         CheckResult(
             "ERROR" if internal_station_rows else "OK",
@@ -311,33 +415,44 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
+    anchor_component = aliased(StationComponent, name="anchor_component")
+    component_summary = func.group_concat(
+        cast(StationComponent.id, TEXT)
+        .concat(":")
+        .concat(StationComponent.anchor_status),
+        ", ",
+    )
     missing_anchor_rows = connection.execute(
-        """
-        SELECT
-            s.id,
-            s.source_id,
-            s.station_code,
-            s.name,
-            g.group_code,
-            g.display_name,
-            l.id,
-            l.name,
-            l.operator_name,
-            s.geometry_status,
-            GROUP_CONCAT(sc.id || ':' || sc.anchor_status, ', ')
-        FROM station AS s
-        JOIN station_group AS g ON g.id = s.group_id
-        JOIN rail_line AS l ON l.id = s.line_id
-        LEFT JOIN station_component AS sc ON sc.station_id = s.id
-        WHERE NOT EXISTS (
-            SELECT 1 FROM station_component AS anchor_component
-            JOIN station_anchor AS a ON a.station_component_id = anchor_component.id
-            WHERE anchor_component.station_id = s.id
+        select(
+            Station.id,
+            Station.source_id,
+            Station.station_code,
+            Station.name,
+            StationGroup.group_code,
+            StationGroup.display_name,
+            RailLine.id,
+            RailLine.name,
+            RailLine.operator_name,
+            Station.geometry_status,
+            component_summary,
         )
-        GROUP BY s.id
-        ORDER BY s.id
-        """
-    ).fetchall()
+        .join(StationGroup, StationGroup.id == Station.group_id)
+        .join(RailLine, RailLine.id == Station.line_id)
+        .outerjoin(StationComponent, StationComponent.station_id == Station.id)
+        .where(
+            ~exists(
+                select(literal(1))
+                .select_from(anchor_component)
+                .join(
+                    StationAnchor,
+                    StationAnchor.station_component_id == anchor_component.id,
+                )
+                .where(anchor_component.station_id == Station.id)
+            )
+        )
+        .group_by(Station.id)
+        .order_by(Station.id)
+    ).all()
     missing_anchor_details = [
         (
             f"station_id={row[0]}, source_id={row[1]}, station_code={row[2]}, "
@@ -358,24 +473,38 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    topology_errors = connection.execute(
-        """
-        WITH degree AS (
-            SELECT node_id, COUNT(*) AS degree
-            FROM (
-                SELECT from_node_id AS node_id FROM atomic_segment
-                UNION ALL
-                SELECT to_node_id AS node_id FROM atomic_segment
-            )
-            GROUP BY node_id
+    segment_endpoints = union_all(
+        select(AtomicSegment.from_node_id.label("node_id")),
+        select(AtomicSegment.to_node_id.label("node_id")),
+    ).subquery()
+    degree = (
+        select(
+            segment_endpoints.c.node_id,
+            func.count().label("degree"),
         )
-        SELECT COUNT(*)
-        FROM network_node AS n
-        JOIN degree AS d ON d.node_id = n.id
-        WHERE (n.topology_type = 'junction' AND d.degree < 3)
-           OR (n.topology_type <> 'junction' AND d.degree >= 3)
-        """
-    ).fetchone()[0]
+        .group_by(segment_endpoints.c.node_id)
+        .cte("degree")
+    )
+    topology_errors = int(
+        connection.scalar(
+            select(func.count())
+            .select_from(NetworkNode)
+            .join(degree, degree.c.node_id == NetworkNode.id)
+            .where(
+                or_(
+                    and_(
+                        NetworkNode.topology_type == "junction",
+                        degree.c.degree < 3,
+                    ),
+                    and_(
+                        NetworkNode.topology_type != "junction",
+                        degree.c.degree >= 3,
+                    ),
+                )
+            )
+        )
+        or 0
+    )
     results.append(
         CheckResult(
             "WARN" if topology_errors else "OK",
@@ -385,9 +514,14 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    blank_group_names = connection.execute(
-        "SELECT COUNT(*) FROM station_group WHERE TRIM(display_name) = ''"
-    ).fetchone()[0]
+    blank_group_names = int(
+        connection.scalar(
+            select(func.count())
+            .select_from(StationGroup)
+            .where(func.trim(StationGroup.display_name) == "")
+        )
+        or 0
+    )
     results.append(
         CheckResult(
             "WARN" if blank_group_names else "OK",
@@ -397,15 +531,20 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    invalid_passenger_groups = connection.execute(
-        "SELECT COUNT(*) FROM station_group WHERE passengers < 0"
-    ).fetchone()[0]
+    invalid_passenger_groups = int(
+        connection.scalar(
+            select(func.count())
+            .select_from(StationGroup)
+            .where(StationGroup.passengers < 0)
+        )
+        or 0
+    )
     available_passenger_groups, missing_passenger_groups = connection.execute(
-        """
-        SELECT COUNT(passengers), COUNT(*) - COUNT(passengers)
-        FROM station_group
-        """
-    ).fetchone()
+        select(
+            func.count(StationGroup.passengers),
+            func.count() - func.count(StationGroup.passengers),
+        ).select_from(StationGroup)
+    ).one()
     results.append(
         CheckResult(
             "ERROR" if invalid_passenger_groups else "OK",
@@ -419,23 +558,32 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
         )
     )
 
-    op_line_count = connection.execute(
-        "SELECT COUNT(*) FROM operational_line"
-    ).fetchone()[0]
-    op_stop_count = connection.execute(
-        "SELECT COUNT(*) FROM operational_line_stop"
-    ).fetchone()[0]
-    op_edge_count = connection.execute(
-        "SELECT COUNT(*) FROM operational_edge"
-    ).fetchone()[0]
-    region_group_counts = dict(
-        connection.execute(
-            "SELECT region, COUNT(*) FROM station_group WHERE region IS NOT NULL GROUP BY region"
-        ).fetchall()
+    op_line_count = int(
+        connection.scalar(select(func.count()).select_from(OperationalLine))
+        or 0
     )
+    op_stop_count = int(
+        connection.scalar(select(func.count()).select_from(OperationalLineStop))
+        or 0
+    )
+    op_edge_count = int(
+        connection.scalar(select(func.count()).select_from(OperationalEdge))
+        or 0
+    )
+    region_group_counts = {
+        reg: int(cnt)
+        for reg, cnt in connection.execute(
+            select(StationGroup.region, func.count())
+            .where(StationGroup.region.is_not(None))
+            .group_by(StationGroup.region)
+        ).all()
+    }
     region_line_stop_counts: dict[str, dict[int, int]] = {"tokyo": {}, "kinki": {}}
     for op_line_id, pref_code in connection.execute(
-        "SELECT operational_line_id, pref_code FROM operational_line_stop"
+        select(
+            OperationalLineStop.operational_line_id,
+            OperationalLineStop.pref_code,
+        )
     ):
         reg = classify_pref_region(pref_code)
         if reg in region_line_stop_counts:
@@ -464,23 +612,31 @@ def validate_database(connection: sqlite3.Connection) -> list[CheckResult]:
     return results
 
 
-def count_chain_errors(connection: sqlite3.Connection) -> int:
+def count_chain_errors(connection: Connection) -> int:
     errors = 0
     edge_rows = connection.execute(
-        "SELECT id, from_node_id, to_node_id FROM graph_edge WHERE edge_kind = 'rail'"
+        select(
+            GraphEdge.id,
+            GraphEdge.from_node_id,
+            GraphEdge.to_node_id,
+        ).where(GraphEdge.edge_kind == "rail")
+    ).all()
+    seg_stmt = (
+        select(
+            GraphEdgeHasAtomicSegment.sequence_no,
+            GraphEdgeHasAtomicSegment.forward,
+            AtomicSegment.from_node_id,
+            AtomicSegment.to_node_id,
+        )
+        .join(
+            AtomicSegment,
+            AtomicSegment.id == GraphEdgeHasAtomicSegment.atomic_segment_id,
+        )
+        .where(GraphEdgeHasAtomicSegment.graph_edge_id == bindparam("edge_id"))
+        .order_by(GraphEdgeHasAtomicSegment.sequence_no)
     )
     for edge_id, expected_start, expected_end in edge_rows:
-        rows = connection.execute(
-            """
-            SELECT relation.sequence_no, relation.forward,
-                   s.from_node_id, s.to_node_id
-            FROM graph_edge_has_atomic_segment AS relation
-            JOIN atomic_segment AS s ON s.id = relation.atomic_segment_id
-            WHERE relation.graph_edge_id = ?
-            ORDER BY relation.sequence_no
-            """,
-            (edge_id,),
-        ).fetchall()
+        rows = connection.execute(seg_stmt, {"edge_id": edge_id}).all()
         if not rows:
             errors += 1
             continue
@@ -502,28 +658,40 @@ def count_chain_errors(connection: sqlite3.Connection) -> int:
     return errors
 
 
-def count_connection_path_errors(connection: sqlite3.Connection) -> int:
+def count_connection_path_errors(connection: Connection) -> int:
     errors = 0
+    from_anchor = aliased(StationAnchor, name="from_anchor")
+    to_anchor = aliased(StationAnchor, name="to_anchor")
     connection_rows = connection.execute(
-        """
-        SELECT c.id, from_anchor.node_id, to_anchor.node_id
-        FROM station_connection AS c
-        JOIN station_anchor AS from_anchor ON from_anchor.id = c.from_anchor_id
-        JOIN station_anchor AS to_anchor ON to_anchor.id = c.to_anchor_id
-        """
+        select(
+            StationConnection.id,
+            from_anchor.node_id,
+            to_anchor.node_id,
+        )
+        .join(from_anchor, from_anchor.id == StationConnection.from_anchor_id)
+        .join(to_anchor, to_anchor.id == StationConnection.to_anchor_id)
+    ).all()
+    edge_stmt = (
+        select(
+            StationConnectionHasGraphEdge.sequence_no,
+            StationConnectionHasGraphEdge.forward,
+            GraphEdge.from_node_id,
+            GraphEdge.to_node_id,
+        )
+        .join(
+            GraphEdge,
+            GraphEdge.id == StationConnectionHasGraphEdge.graph_edge_id,
+        )
+        .where(
+            StationConnectionHasGraphEdge.station_connection_id
+            == bindparam("connection_id")
+        )
+        .order_by(StationConnectionHasGraphEdge.sequence_no)
     )
     for connection_id, expected_start, expected_end in connection_rows:
         rows = connection.execute(
-            """
-            SELECT relation.sequence_no, relation.forward,
-                   ge.from_node_id, ge.to_node_id
-            FROM station_connection_has_graph_edge AS relation
-            JOIN graph_edge AS ge ON ge.id = relation.graph_edge_id
-            WHERE relation.station_connection_id = ?
-            ORDER BY relation.sequence_no
-            """,
-            (connection_id,),
-        ).fetchall()
+            edge_stmt, {"connection_id": connection_id}
+        ).all()
         current = expected_start
         valid = bool(rows)
         for expected_sequence, (sequence_no, forward, from_node, to_node) in enumerate(
@@ -539,23 +707,21 @@ def count_connection_path_errors(connection: sqlite3.Connection) -> int:
     return errors
 
 
-def sql_filter(
-    line_ids: list[int] | None,
-    alias: str,
-    column: str = "line_id",
-) -> tuple[str, list[int]]:
-    if not line_ids:
-        return "", []
-    placeholders = ", ".join("?" for _ in line_ids)
-    return f" AND {alias}.{column} IN ({placeholders})", line_ids
-
-
 def load_visual_data(
-    connection: sqlite3.Connection, line_ids: list[int] | None
+    connection: Connection, line_ids: list[int] | None
 ) -> dict[str, Any]:
     from collections import defaultdict, deque
 
-    line_where, line_parameters = sql_filter(line_ids, "l", "id")
+    line_stmt = select(
+        RailLine.id,
+        RailLine.railway_type_code,
+        RailLine.provider_type_code,
+        RailLine.name,
+        RailLine.operator_name,
+    )
+    if line_ids:
+        line_stmt = line_stmt.where(RailLine.id.in_(line_ids))
+    line_stmt = line_stmt.order_by(RailLine.id)
     lines = [
         {
             "id": row[0],
@@ -564,17 +730,7 @@ def load_visual_data(
             "name": row[3],
             "operator": row[4],
         }
-        for row in connection.execute(
-            """
-            SELECT l.id, l.railway_type_code, l.provider_type_code,
-                   l.name, l.operator_name
-            FROM rail_line AS l
-            WHERE 1 = 1
-            """
-            + line_where
-            + " ORDER BY l.id",
-            line_parameters,
-        )
+        for row in connection.execute(line_stmt)
     ]
 
     stops_by_line: dict[int, dict[int, str | None]] = defaultdict(dict)
@@ -583,7 +739,11 @@ def load_visual_data(
         lambda: {"tokyo": 0, "kinki": 0}
     )
     for stop_id, op_line_id, pref_code in connection.execute(
-        "SELECT id, operational_line_id, pref_code FROM operational_line_stop"
+        select(
+            OperationalLineStop.id,
+            OperationalLineStop.operational_line_id,
+            OperationalLineStop.pref_code,
+        )
     ):
         sid = int(stop_id)
         olid = int(op_line_id)
@@ -613,12 +773,17 @@ def load_visual_data(
             "total_distance_m": round(row[8], 1),
         }
         for row in connection.execute(
-            """
-            SELECT id, line_code, name, operator_name,
-                   line_color, service_kind, is_loop, station_count, total_distance_m
-            FROM operational_line
-            ORDER BY id
-            """
+            select(
+                OperationalLine.id,
+                OperationalLine.line_code,
+                OperationalLine.name,
+                OperationalLine.operator_name,
+                OperationalLine.line_color,
+                OperationalLine.service_kind,
+                OperationalLine.is_loop,
+                OperationalLine.station_count,
+                OperationalLine.total_distance_m,
+            ).order_by(OperationalLine.id)
         )
     ]
 
@@ -626,12 +791,17 @@ def load_visual_data(
         lambda: defaultdict(set)
     )
     for olid, u, v, ge_id in connection.execute(
-        """
-        SELECT oe.operational_line_id, oe.from_stop_id, oe.to_stop_id, h.graph_edge_id
-        FROM operational_edge AS oe
-        JOIN operational_edge_has_graph_edge AS h ON h.operational_edge_id = oe.id
-        WHERE oe.direction = 'forward'
-        """
+        select(
+            OperationalEdge.operational_line_id,
+            OperationalEdge.from_stop_id,
+            OperationalEdge.to_stop_id,
+            OperationalEdgeHasGraphEdge.graph_edge_id,
+        )
+        .join(
+            OperationalEdgeHasGraphEdge,
+            OperationalEdgeHasGraphEdge.operational_edge_id == OperationalEdge.id,
+        )
+        .where(OperationalEdge.direction == "forward")
     ):
         pair = (u, v) if u < v else (v, u)
         pair_ges_by_line[int(olid)][pair].add(int(ge_id))
@@ -674,12 +844,19 @@ def load_visual_data(
 
     op_lines_by_edge: dict[int, list[int]] = {}
     for graph_edge_id, op_line_id in connection.execute(
-        """
-        SELECT DISTINCT h.graph_edge_id, oe.operational_line_id
-        FROM operational_edge_has_graph_edge AS h
-        JOIN operational_edge AS oe ON oe.id = h.operational_edge_id
-        ORDER BY h.graph_edge_id, oe.operational_line_id
-        """
+        select(
+            OperationalEdgeHasGraphEdge.graph_edge_id,
+            OperationalEdge.operational_line_id,
+        )
+        .distinct()
+        .join(
+            OperationalEdge,
+            OperationalEdge.id == OperationalEdgeHasGraphEdge.operational_edge_id,
+        )
+        .order_by(
+            OperationalEdgeHasGraphEdge.graph_edge_id,
+            OperationalEdge.operational_line_id,
+        )
     ):
         op_lines_by_edge.setdefault(int(graph_edge_id), []).append(int(op_line_id))
 
@@ -708,28 +885,41 @@ def load_visual_data(
 
     node_coords = {
         row[0]: (row[1], row[2])
-        for row in connection.execute("SELECT id, lon, lat FROM network_node")
+        for row in connection.execute(
+            select(NetworkNode.id, NetworkNode.lon, NetworkNode.lat)
+        )
     }
 
-    edge_where, edge_parameters = sql_filter(line_ids, "s")
-    edge_query = (
-        """
-        SELECT
-            ge.id, ge.distance_m, ge.from_node_id, ge.to_node_id,
-            s.line_id, relation.sequence_no, relation.forward,
-            s.from_node_id, s.to_node_id
-        FROM graph_edge AS ge
-        JOIN graph_edge_has_atomic_segment AS relation
-            ON relation.graph_edge_id = ge.id
-        JOIN atomic_segment AS s ON s.id = relation.atomic_segment_id
-        WHERE ge.edge_kind = 'rail'
-        """
-        + edge_where
-        + " ORDER BY ge.id, relation.sequence_no"
+    edge_stmt = (
+        select(
+            GraphEdge.id,
+            GraphEdge.distance_m,
+            GraphEdge.from_node_id,
+            GraphEdge.to_node_id,
+            AtomicSegment.line_id,
+            GraphEdgeHasAtomicSegment.sequence_no,
+            GraphEdgeHasAtomicSegment.forward,
+            AtomicSegment.from_node_id,
+            AtomicSegment.to_node_id,
+        )
+        .join(
+            GraphEdgeHasAtomicSegment,
+            GraphEdgeHasAtomicSegment.graph_edge_id == GraphEdge.id,
+        )
+        .join(
+            AtomicSegment,
+            AtomicSegment.id == GraphEdgeHasAtomicSegment.atomic_segment_id,
+        )
+        .where(GraphEdge.edge_kind == "rail")
+    )
+    if line_ids:
+        edge_stmt = edge_stmt.where(AtomicSegment.line_id.in_(line_ids))
+    edge_stmt = edge_stmt.order_by(
+        GraphEdge.id, GraphEdgeHasAtomicSegment.sequence_no
     )
     edges_by_id: dict[int, dict[str, Any]] = {}
     edge_ids_by_node: dict[int, set[int]] = {}
-    for row in connection.execute(edge_query, edge_parameters):
+    for row in connection.execute(edge_stmt):
         (
             edge_id,
             distance_m,
@@ -775,20 +965,26 @@ def load_visual_data(
         stop_name,
         pref_code,
     ) in connection.execute(
-        """
-        SELECT
-            sc.station_id,
-            s.group_id,
-            ols.operational_line_id,
-            ols.id,
-            ols.stop_name,
-            ols.pref_code
-        FROM operational_line_stop AS ols
-        JOIN station_anchor AS a ON a.id = ols.station_anchor_id
-        JOIN station_component AS sc ON sc.id = a.station_component_id
-        JOIN station AS s ON s.id = sc.station_id
-        ORDER BY ols.operational_line_id, ols.id
-        """
+        select(
+            StationComponent.station_id,
+            Station.group_id,
+            OperationalLineStop.operational_line_id,
+            OperationalLineStop.id,
+            OperationalLineStop.stop_name,
+            OperationalLineStop.pref_code,
+        )
+        .join(
+            StationAnchor,
+            StationAnchor.id == OperationalLineStop.station_anchor_id,
+        )
+        .join(
+            StationComponent,
+            StationComponent.id == StationAnchor.station_component_id,
+        )
+        .join(Station, Station.id == StationComponent.station_id)
+        .order_by(
+            OperationalLineStop.operational_line_id, OperationalLineStop.id
+        )
     ):
         station_int = int(st_id)
         group_int = int(grp_id)
@@ -805,35 +1001,49 @@ def load_visual_data(
         )
 
     group_columns = {
-        row[1] for row in connection.execute("PRAGMA table_info(station_group)")
+        col["name"] for col in inspect(connection).get_columns("station_group")
     }
-    group_region_expr = "g.region" if "region" in group_columns else "NULL"
-    midpoint_lon_expr = "g.midpoint_lon" if "midpoint_lon" in group_columns else "NULL"
-    midpoint_lat_expr = "g.midpoint_lat" if "midpoint_lat" in group_columns else "NULL"
-    surrounding_pop_expr = (
-        "g.surrounding_population"
-        if "surrounding_population" in group_columns
-        else "NULL"
+
+    def _group_col(attr_name: str) -> Any:
+        return getattr(StationGroup, attr_name) if attr_name in group_columns else null()
+
+    ranked_anchor = ranked_station_anchors_cte("ranked_anchor")
+    station_stmt = (
+        select(
+            ranked_anchor.c.node_id,
+            NetworkNode.lon,
+            NetworkNode.lat,
+            Station.id,
+            Station.source_id,
+            Station.station_code,
+            Station.name,
+            StationGroup.id,
+            StationGroup.group_code,
+            StationGroup.display_name,
+            StationGroup.passengers,
+            _group_col("region"),
+            _group_col("midpoint_lon"),
+            _group_col("midpoint_lat"),
+            _group_col("surrounding_population"),
+            _group_col("betweenness_centrality"),
+            _group_col("harmonic_centrality"),
+            _group_col("regional_betweenness_centrality"),
+            _group_col("regional_harmonic_centrality"),
+            Station.line_id,
+            RailLine.name,
+            NetworkNode.topology_type,
+        )
+        .select_from(ranked_anchor)
+        .join(Station, Station.id == ranked_anchor.c.station_id)
+        .join(StationGroup, StationGroup.id == Station.group_id)
+        .join(RailLine, RailLine.id == Station.line_id)
+        .join(NetworkNode, NetworkNode.id == ranked_anchor.c.node_id)
+        .where(ranked_anchor.c.rank_no == 1)
     )
-    grp_bc_expr = (
-        "g.betweenness_centrality"
-        if "betweenness_centrality" in group_columns
-        else "NULL"
-    )
-    grp_hc_expr = (
-        "g.harmonic_centrality" if "harmonic_centrality" in group_columns else "NULL"
-    )
-    grp_rbc_expr = (
-        "g.regional_betweenness_centrality"
-        if "regional_betweenness_centrality" in group_columns
-        else "NULL"
-    )
-    grp_rhc_expr = (
-        "g.regional_harmonic_centrality"
-        if "regional_harmonic_centrality" in group_columns
-        else "NULL"
-    )
-    station_where, station_parameters = sql_filter(line_ids, "s")
+    if line_ids:
+        station_stmt = station_stmt.where(Station.line_id.in_(line_ids))
+    station_stmt = station_stmt.order_by(Station.id)
+
     stations = [
         {
             "node": row[0],
@@ -865,40 +1075,7 @@ def load_visual_data(
             "line_name": row[20],
             "topology": row[21],
         }
-        for row in connection.execute(
-            f"""
-            WITH ranked_anchor AS (
-                SELECT
-                    a.node_id,
-                    sc.station_id,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY sc.station_id
-                        ORDER BY a.is_primary DESC, sc.component_no, a.anchor_no
-                    ) AS rank_no
-                FROM station_anchor AS a
-                JOIN station_component AS sc ON sc.id = a.station_component_id
-            )
-            SELECT
-                ra.node_id, n.lon, n.lat,
-                s.id, s.source_id, s.station_code, s.name,
-                g.id, g.group_code, g.display_name, g.passengers,
-                {group_region_expr},
-                {midpoint_lon_expr}, {midpoint_lat_expr},
-                {surrounding_pop_expr},
-                {grp_bc_expr}, {grp_hc_expr},
-                {grp_rbc_expr}, {grp_rhc_expr},
-                s.line_id, l.name, n.topology_type
-            FROM ranked_anchor AS ra
-            JOIN station AS s ON s.id = ra.station_id
-            JOIN station_group AS g ON g.id = s.group_id
-            JOIN rail_line AS l ON l.id = s.line_id
-            JOIN network_node AS n ON n.id = ra.node_id
-            WHERE ra.rank_no = 1
-            """
-            + station_where
-            + " ORDER BY s.id",
-            station_parameters,
-        )
+        for row in connection.execute(station_stmt)
     ]
     for station in stations:
         sid = int(station["station"])
@@ -924,19 +1101,18 @@ def load_visual_data(
             st_regions.update(edges_by_id.get(eid, {}).get("regions", ()))
         station["regions"] = sorted(st_regions)
 
-    junction_where, junction_parameters = sql_filter(line_ids, "n")
+    junction_stmt = select(
+        NetworkNode.id,
+        NetworkNode.lon,
+        NetworkNode.lat,
+        NetworkNode.line_id,
+    ).where(NetworkNode.topology_type == "junction")
+    if line_ids:
+        junction_stmt = junction_stmt.where(NetworkNode.line_id.in_(line_ids))
+    junction_stmt = junction_stmt.order_by(NetworkNode.id)
     junctions = [
         {"node": row[0], "lon": row[1], "lat": row[2], "line": row[3]}
-        for row in connection.execute(
-            """
-            SELECT n.id, n.lon, n.lat, n.line_id
-            FROM network_node AS n
-            WHERE n.topology_type = 'junction'
-            """
-            + junction_where
-            + " ORDER BY n.id",
-            junction_parameters,
-        )
+        for row in connection.execute(junction_stmt)
     ]
     for junction in junctions:
         j_regions: set[str] = set()
@@ -959,6 +1135,13 @@ def load_visual_data(
         raise RuntimeError("指定範圍沒有可視化的 graph_edge。")
     lons = [point[0] for point in all_points]
     lats = [point[1] for point in all_points]
+
+    s_from_op = aliased(OperationalLineStop, name="s_from")
+    a_from_op = aliased(StationAnchor, name="a_from")
+    sc_from_op = aliased(StationComponent, name="sc_from")
+    s_to_op = aliased(OperationalLineStop, name="s_to")
+    a_to_op = aliased(StationAnchor, name="a_to")
+    sc_to_op = aliased(StationComponent, name="sc_to")
     connections = [
         {
             "id": row[0],
@@ -971,29 +1154,43 @@ def load_visual_data(
             "op_line_name": row[6],
             "graph_edges": [int(x) for x in (row[4] or "").split(",") if x],
         }
-        for row in connection.execute("""
-            SELECT
-                oe.id,
-                sc_from.station_id,
-                sc_to.station_id,
-                oe.distance_m,
-                GROUP_CONCAT(h.graph_edge_id),
-                ol.id,
-                ol.name
-            FROM operational_edge AS oe
-            JOIN operational_line AS ol ON ol.id = oe.operational_line_id
-            JOIN operational_line_stop AS s_from ON s_from.id = oe.from_stop_id
-            JOIN station_anchor AS a_from ON a_from.id = s_from.station_anchor_id
-            JOIN station_component AS sc_from ON sc_from.id = a_from.station_component_id
-            JOIN operational_line_stop AS s_to ON s_to.id = oe.to_stop_id
-            JOIN station_anchor AS a_to ON a_to.id = s_to.station_anchor_id
-            JOIN station_component AS sc_to ON sc_to.id = a_to.station_component_id
-            LEFT JOIN operational_edge_has_graph_edge AS h ON h.operational_edge_id = oe.id
-            WHERE oe.direction = 'forward'
-            GROUP BY oe.id
-        """)
+        for row in connection.execute(
+            select(
+                OperationalEdge.id,
+                sc_from_op.station_id,
+                sc_to_op.station_id,
+                OperationalEdge.distance_m,
+                func.group_concat(OperationalEdgeHasGraphEdge.graph_edge_id),
+                OperationalLine.id,
+                OperationalLine.name,
+            )
+            .join(
+                OperationalLine,
+                OperationalLine.id == OperationalEdge.operational_line_id,
+            )
+            .join(s_from_op, s_from_op.id == OperationalEdge.from_stop_id)
+            .join(a_from_op, a_from_op.id == s_from_op.station_anchor_id)
+            .join(sc_from_op, sc_from_op.id == a_from_op.station_component_id)
+            .join(s_to_op, s_to_op.id == OperationalEdge.to_stop_id)
+            .join(a_to_op, a_to_op.id == s_to_op.station_anchor_id)
+            .join(sc_to_op, sc_to_op.id == a_to_op.station_component_id)
+            .outerjoin(
+                OperationalEdgeHasGraphEdge,
+                OperationalEdgeHasGraphEdge.operational_edge_id
+                == OperationalEdge.id,
+            )
+            .where(OperationalEdge.direction == "forward")
+            .group_by(OperationalEdge.id)
+        )
     ]
 
+    a_from_leg = aliased(StationAnchor, name="a_from")
+    sc_from_leg = aliased(StationComponent, name="sc_from")
+    s_from_leg = aliased(Station, name="s_from")
+    l_from_leg = aliased(RailLine, name="l_from")
+    a_to_leg = aliased(StationAnchor, name="a_to")
+    sc_to_leg = aliased(StationComponent, name="sc_to")
+    s_to_leg = aliased(Station, name="s_to")
     legacy_connections = [
         {
             "id": row[0],
@@ -1007,23 +1204,30 @@ def load_visual_data(
             "shinkansen": row[5] == "1",
             "graph_edges": [int(x) for x in (row[4] or "").split(",") if x],
         }
-        for row in connection.execute("""
-            SELECT
-                c.id, s_from.id, s_to.id, c.distance_m,
-                GROUP_CONCAT(h.graph_edge_id),
-                l_from.provider_type_code
-            FROM station_connection AS c
-            JOIN station_anchor AS a_from ON a_from.id = c.from_anchor_id
-            JOIN station_component AS sc_from ON sc_from.id = a_from.station_component_id
-            JOIN station AS s_from ON s_from.id = sc_from.station_id
-            JOIN rail_line AS l_from ON l_from.id = s_from.line_id
-            JOIN station_anchor AS a_to ON a_to.id = c.to_anchor_id
-            JOIN station_component AS sc_to ON sc_to.id = a_to.station_component_id
-            JOIN station AS s_to ON s_to.id = sc_to.station_id
-            LEFT JOIN station_connection_has_graph_edge AS h ON h.station_connection_id = c.id
-            WHERE c.direction = 'forward'
-            GROUP BY c.id
-        """)
+        for row in connection.execute(
+            select(
+                StationConnection.id,
+                s_from_leg.id,
+                s_to_leg.id,
+                StationConnection.distance_m,
+                func.group_concat(StationConnectionHasGraphEdge.graph_edge_id),
+                l_from_leg.provider_type_code,
+            )
+            .join(a_from_leg, a_from_leg.id == StationConnection.from_anchor_id)
+            .join(sc_from_leg, sc_from_leg.id == a_from_leg.station_component_id)
+            .join(s_from_leg, s_from_leg.id == sc_from_leg.station_id)
+            .join(l_from_leg, l_from_leg.id == s_from_leg.line_id)
+            .join(a_to_leg, a_to_leg.id == StationConnection.to_anchor_id)
+            .join(sc_to_leg, sc_to_leg.id == a_to_leg.station_component_id)
+            .join(s_to_leg, s_to_leg.id == sc_to_leg.station_id)
+            .outerjoin(
+                StationConnectionHasGraphEdge,
+                StationConnectionHasGraphEdge.station_connection_id
+                == StationConnection.id,
+            )
+            .where(StationConnection.direction == "forward")
+            .group_by(StationConnection.id)
+        )
     ]
 
     counts = {
@@ -2914,48 +3118,52 @@ def main() -> None:
     database = args.database.expanduser().resolve()
     mode_label = "検証のみ" if args.check_only else "検証・HTML可視化生成"
     print_task_header(
-        f"鉄道ネットワーク検証・可視化 (visualizers.network_db)",
+        "鉄道ネットワーク検証・可視化 (visualizers.network_db)",
         f"{database.name} / {mode_label}",
     )
     if not database.is_file():
         raise FileNotFoundError(f"找不到 SQLite: {database}")
 
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
-        print_section("1. データベース整合性検査")
-        checks = validate_database(connection)
-        ok_checks = [r for r in checks if r.level == "OK"]
-        warn_checks = [r for r in checks if r.level == "WARN"]
-        error_checks = [r for r in checks if r.level == "ERROR"]
-        if args.verbose:
-            for result in checks:
-                if result.level == "OK":
-                    print_ok(result.message)
-                elif result.level == "WARN":
+    engine = create_sqlite_engine(database, readonly=True)
+    try:
+        with engine.connect() as connection:
+            print_section("1. データベース整合性検査")
+            checks = validate_database(connection)
+            ok_checks = [r for r in checks if r.level == "OK"]
+            warn_checks = [r for r in checks if r.level == "WARN"]
+            error_checks = [r for r in checks if r.level == "ERROR"]
+            if args.verbose:
+                for result in checks:
+                    if result.level == "OK":
+                        print_ok(result.message)
+                    elif result.level == "WARN":
+                        print_warn(result.message)
+                    else:
+                        print_error(result.message)
+                    for detail in result.details:
+                        print_dim(f"       - {detail}")
+            else:
+                print_ok(f"整合性検査 {len(ok_checks)} 項目合格")
+                for result in ok_checks[-2:]:
+                    print_dim(f"  {result.message}")
+                for result in warn_checks:
                     print_warn(result.message)
-                else:
+                    for detail in result.details:
+                        print_dim(f"  - {detail}")
+                for result in error_checks:
                     print_error(result.message)
-                for detail in result.details:
-                    print_dim(f"       - {detail}")
-        else:
-            print_ok(f"整合性検査 {len(ok_checks)} 項目合格")
-            for result in ok_checks[-2:]:
-                print_dim(f"  {result.message}")
-            for result in warn_checks:
-                print_warn(result.message)
-                for detail in result.details:
-                    print_dim(f"  - {detail}")
-            for result in error_checks:
-                print_error(result.message)
-                for detail in result.details:
-                    print_dim(f"  - {detail}")
-        has_error = bool(error_checks)
-        has_warning = bool(warn_checks)
-        if has_error or (args.strict and has_warning):
-            raise SystemExit(1)
-        if args.check_only:
-            return
-        print_section("2. HTML 可視化ファイル出力")
-        data = load_visual_data(connection, args.line_id)
+                    for detail in result.details:
+                        print_dim(f"  - {detail}")
+            has_error = bool(error_checks)
+            has_warning = bool(warn_checks)
+            if has_error or (args.strict and has_warning):
+                raise SystemExit(1)
+            if args.check_only:
+                return
+            print_section("2. HTML 可視化ファイル出力")
+            data = load_visual_data(connection, args.line_id)
+    finally:
+        engine.dispose()
 
     output = (args.output or default_output_path(database)).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)

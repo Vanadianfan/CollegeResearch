@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from shared.params import DEFAULT_TIME_CUTOFF_S
+
 from .sensitivity import (
     DEFAULT_OUTPUT_DIR,
     DEFAULT_RAIL_DB,

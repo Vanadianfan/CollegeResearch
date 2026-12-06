@@ -3,27 +3,98 @@
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import time
 from pathlib import Path
 
 import pandas as pd
+from sqlalchemy import (
+    Connection,
+    ForeignKey,
+    Index,
+    delete,
+    distinct,
+    func,
+    insert,
+    inspect,
+    literal,
+    select,
+)
+from sqlalchemy.dialects.sqlite import INTEGER, REAL, TEXT, TIMESTAMP
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from rail_data.schema import (
+    OperationalLine,
+    OperationalLineStop,
+    Station,
+    StationAnchor,
+    StationComponent,
+    StationGroup,
+)
 from shared.console import (
     print_dim,
     print_done,
-    print_error,
     print_report_header,
     print_section,
     print_task_header,
 )
+from shared.db import create_sqlite_engine
 from shared.params import DEFAULT_TIME_CUTOFF_S, NetworkParams
 from shared.pathfinding import RailwayGraph
+
 from .calculate import compute_group_centralities, load_stop_to_group
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAIL_DB = PROJECT_ROOT / "rail_network.sqlite"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "network_sensitivity"
+
+
+class SensitivityBase(DeclarativeBase):
+    """Declarative base for sensitivity analysis SQLite output databases."""
+
+
+class Scenario(SensitivityBase):
+    __tablename__ = "scenario"
+
+    scenario_id: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    description: Mapped[str] = mapped_column(TEXT, nullable=False)
+    max_transfer_distance_m: Mapped[float] = mapped_column(REAL, nullable=False)
+    fixed_transfer_penalty_s: Mapped[float] = mapped_column(REAL, nullable=False)
+    train_stop_penalty_s: Mapped[float] = mapped_column(REAL, nullable=False)
+    time_cutoff_s: Mapped[float | None] = mapped_column(REAL)
+    created_at: Mapped[str | None] = mapped_column(
+        TIMESTAMP, server_default=func.current_timestamp()
+    )
+
+
+class StationCentralityResult(SensitivityBase):
+    __tablename__ = "station_centrality_result"
+
+    scenario_id: Mapped[str] = mapped_column(
+        TEXT, ForeignKey("scenario.scenario_id"), primary_key=True
+    )
+    station_id: Mapped[int] = mapped_column(INTEGER, primary_key=True)
+    station_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    line_name: Mapped[str] = mapped_column(TEXT, nullable=False)
+    betweenness_centrality: Mapped[float] = mapped_column(REAL, nullable=False)
+    harmonic_centrality: Mapped[float] = mapped_column(REAL, nullable=False)
+    rank_bc: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    rank_hc: Mapped[int] = mapped_column(INTEGER, nullable=False)
+
+    __table_args__ = (
+        Index("idx_station_centrality_scenario", scenario_id),
+        Index("idx_station_centrality_station", station_id),
+    )
+
+
+class CorrelationMatrix(SensitivityBase):
+    __tablename__ = "correlation_matrix"
+
+    metric: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    scenario_a: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    scenario_b: Mapped[str] = mapped_column(TEXT, primary_key=True)
+    rho: Mapped[float] = mapped_column(REAL, nullable=False)
 
 
 def build_sensitivity_db_path(
@@ -121,158 +192,107 @@ CUTOFF_SCENARIOS = build_scenarios(time_cutoff_s=DEFAULT_TIME_CUTOFF_S)
 STANDARD_SCENARIOS = CUTOFF_SCENARIOS
 
 
-def ensure_sensitivity_schema(out_con: sqlite3.Connection) -> None:
+def ensure_sensitivity_schema(out_con: Connection) -> None:
     """
     建立感度分析 SQLite 所需資料表結構。
     network_sensitivity_unbounded.sqlite 與 network_sensitivity_cutoff.sqlite 採用完全一致之內部結構。
     """
-    cur = out_con.cursor()
-    scen_cols = {row[1] for row in cur.execute("PRAGMA table_info(scenario)")}
-    expected_scen_cols = {
-        "scenario_id",
-        "name",
-        "description",
-        "max_transfer_distance_m",
-        "fixed_transfer_penalty_s",
-        "train_stop_penalty_s",
-        "time_cutoff_s",
-        "created_at",
-    }
-    if scen_cols and scen_cols != expected_scen_cols:
-        cur.execute("DROP TABLE IF EXISTS station_centrality_result")
-        cur.execute("DROP TABLE IF EXISTS scenario")
+    inspector = inspect(out_con)
+    expected_scen_cols = {col.name for col in Scenario.__table__.columns}
+    if inspector.has_table("scenario"):
+        scen_cols = {col["name"] for col in inspector.get_columns("scenario")}
+        if scen_cols and scen_cols != expected_scen_cols:
+            StationCentralityResult.__table__.drop(out_con, checkfirst=True)
+            Scenario.__table__.drop(out_con, checkfirst=True)
 
-    res_cols = {
-        row[1] for row in cur.execute("PRAGMA table_info(station_centrality_result)")
-    }
+    inspector = inspect(out_con)
     expected_res_cols = {
-        "scenario_id",
-        "station_id",
-        "station_name",
-        "line_name",
-        "betweenness_centrality",
-        "harmonic_centrality",
-        "rank_bc",
-        "rank_hc",
+        col.name for col in StationCentralityResult.__table__.columns
     }
-    if res_cols and res_cols != expected_res_cols:
-        cur.execute("DROP TABLE IF EXISTS station_centrality_result")
+    if inspector.has_table("station_centrality_result"):
+        res_cols = {
+            col["name"]
+            for col in inspector.get_columns("station_centrality_result")
+        }
+        if res_cols and res_cols != expected_res_cols:
+            StationCentralityResult.__table__.drop(out_con, checkfirst=True)
 
-    out_con.executescript("""
-        CREATE TABLE IF NOT EXISTS scenario (
-            scenario_id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            description TEXT NOT NULL,
-            max_transfer_distance_m REAL NOT NULL,
-            fixed_transfer_penalty_s REAL NOT NULL,
-            train_stop_penalty_s REAL NOT NULL,
-            time_cutoff_s REAL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS station_centrality_result (
-            scenario_id TEXT NOT NULL REFERENCES scenario(scenario_id),
-            station_id INTEGER NOT NULL,
-            station_name TEXT NOT NULL,
-            line_name TEXT NOT NULL,
-            betweenness_centrality REAL NOT NULL,
-            harmonic_centrality REAL NOT NULL,
-            rank_bc INTEGER NOT NULL,
-            rank_hc INTEGER NOT NULL,
-            PRIMARY KEY (scenario_id, station_id)
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_station_centrality_scenario
-            ON station_centrality_result(scenario_id);
-        CREATE INDEX IF NOT EXISTS idx_station_centrality_station
-            ON station_centrality_result(station_id);
-
-        CREATE TABLE IF NOT EXISTS correlation_matrix (
-            metric TEXT NOT NULL,
-            scenario_a TEXT NOT NULL,
-            scenario_b TEXT NOT NULL,
-            rho REAL NOT NULL,
-            PRIMARY KEY (metric, scenario_a, scenario_b)
-        );
-    """)
+    SensitivityBase.metadata.create_all(out_con)
     out_con.commit()
 
 
 def get_station_info(
-    rail_con: sqlite3.Connection,
+    rail_con: Connection,
     region: str | None = None,
 ) -> dict[int, tuple[str, str]]:
     """取得駅グループ名稱與所屬運行路線摘要字典: group_id -> (display_name, operational_lines)"""
-    cur = rail_con.cursor()
-    has_op_stop = (
-        cur.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operational_line_stop'"
-        ).fetchone()
-        is not None
-    )
-    if not has_op_stop:
+    if not inspect(rail_con).has_table("operational_line_stop"):
         raise RuntimeError(
             "operational_line_stop table is missing; sensitivity analysis requires operational topology."
         )
-    if region in ("tokyo", "kinki"):
-        rows = cur.execute(
-            """
-            SELECT sg.id, sg.display_name, GROUP_CONCAT(DISTINCT ol.name)
-            FROM operational_line_stop AS ols
-            JOIN operational_line AS ol ON ol.id = ols.operational_line_id
-            JOIN station_anchor AS a ON a.id = ols.station_anchor_id
-            JOIN station_component AS sc ON sc.id = a.station_component_id
-            JOIN station AS s ON s.id = sc.station_id
-            JOIN station_group AS sg ON sg.id = s.group_id
-            WHERE sg.region = ?
-            GROUP BY sg.id
-            """,
-            (region,),
+    stmt = (
+        select(
+            StationGroup.id,
+            StationGroup.display_name,
+            func.group_concat(distinct(OperationalLine.name)),
         )
-    else:
-        rows = cur.execute(
-            """
-            SELECT sg.id, sg.display_name, GROUP_CONCAT(DISTINCT ol.name)
-            FROM operational_line_stop AS ols
-            JOIN operational_line AS ol ON ol.id = ols.operational_line_id
-            JOIN station_anchor AS a ON a.id = ols.station_anchor_id
-            JOIN station_component AS sc ON sc.id = a.station_component_id
-            JOIN station AS s ON s.id = sc.station_id
-            JOIN station_group AS sg ON sg.id = s.group_id
-            GROUP BY sg.id
-            """
+        .select_from(OperationalLineStop)
+        .join(
+            OperationalLine,
+            OperationalLine.id == OperationalLineStop.operational_line_id,
         )
-    return {int(row[0]): (row[1], row[2] or "") for row in rows.fetchall()}
-
-
-def upsert_scenario_metadata(
-    out_con: sqlite3.Connection, scenario: NetworkParams
-) -> None:
-    """寫入或更新 scenario 元資料（包含三項 OAT 變動參數與時間截斷設定 time_cutoff_s）"""
-    out_con.execute(
-        """
-        INSERT OR REPLACE INTO scenario (
-            scenario_id, name, description,
-            max_transfer_distance_m, fixed_transfer_penalty_s, train_stop_penalty_s, time_cutoff_s
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    """,
-        (
-            scenario.name,
-            scenario.name,
-            scenario.description,
-            scenario.max_transfer_distance_m,
-            scenario.fixed_transfer_penalty_s,
-            scenario.train_stop_penalty_s,
-            scenario.time_cutoff_s,
-        ),
+        .join(
+            StationAnchor,
+            StationAnchor.id == OperationalLineStop.station_anchor_id,
+        )
+        .join(
+            StationComponent,
+            StationComponent.id == StationAnchor.station_component_id,
+        )
+        .join(Station, Station.id == StationComponent.station_id)
+        .join(StationGroup, StationGroup.id == Station.group_id)
+        .group_by(StationGroup.id)
     )
+    if region in ("tokyo", "kinki"):
+        stmt = stmt.where(StationGroup.region == region)
+    return {
+        int(row[0]): (row[1], row[2] or "")
+        for row in rail_con.execute(stmt).all()
+    }
+
+
+def upsert_scenario_metadata(out_con: Connection, scenario: NetworkParams) -> None:
+    """寫入或更新 scenario 元資料（包含三項 OAT 變動參數與時間截斷設定 time_cutoff_s）"""
+    values = {
+        "scenario_id": scenario.name,
+        "name": scenario.name,
+        "description": scenario.description,
+        "max_transfer_distance_m": scenario.max_transfer_distance_m,
+        "fixed_transfer_penalty_s": scenario.fixed_transfer_penalty_s,
+        "train_stop_penalty_s": scenario.train_stop_penalty_s,
+        "time_cutoff_s": scenario.time_cutoff_s,
+    }
+    stmt = sqlite_insert(Scenario).values(values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[Scenario.scenario_id],
+        set_={
+            "name": stmt.excluded.name,
+            "description": stmt.excluded.description,
+            "max_transfer_distance_m": stmt.excluded.max_transfer_distance_m,
+            "fixed_transfer_penalty_s": stmt.excluded.fixed_transfer_penalty_s,
+            "train_stop_penalty_s": stmt.excluded.train_stop_penalty_s,
+            "time_cutoff_s": stmt.excluded.time_cutoff_s,
+            "created_at": func.current_timestamp(),
+        },
+    )
+    out_con.execute(stmt)
     out_con.commit()
 
 
 def run_scenario(
     scenario: NetworkParams,
-    rail_con: sqlite3.Connection,
-    out_con: sqlite3.Connection,
+    rail_con: Connection,
+    out_con: Connection,
     station_info: dict[int, tuple[str, str]],
     force: bool = False,
     region: str | None = None,
@@ -280,10 +300,12 @@ def run_scenario(
     """執行單一情境之路網建置與中心性計算（媒介中心性 & 調和中心性），並存入獨立輸出庫"""
     upsert_scenario_metadata(out_con, scenario)
 
-    existing = out_con.execute(
-        "SELECT 1 FROM station_centrality_result WHERE scenario_id = ? LIMIT 1",
-        (scenario.name,),
-    ).fetchone()
+    existing = out_con.scalar(
+        select(literal(1))
+        .select_from(StationCentralityResult)
+        .where(StationCentralityResult.scenario_id == scenario.name)
+        .limit(1)
+    )
     if existing and not force:
         print_dim(f"  [{scenario.name}] 既存結果をスキップ（--force で再計算）")
         return
@@ -334,38 +356,55 @@ def run_scenario(
 
     # 批次寫入 station_centrality_result
     out_con.execute(
-        "DELETE FROM station_centrality_result WHERE scenario_id = ?", (scenario.name,)
+        delete(StationCentralityResult).where(
+            StationCentralityResult.scenario_id == scenario.name
+        )
     )
     insert_rows = [
-        (
-            scenario.name,
-            row.station_id,
-            row.station_name,
-            row.line_name,
-            row.betweenness_centrality,
-            row.harmonic_centrality,
-            row.rank_bc,
-            row.rank_hc,
-        )
+        {
+            "scenario_id": scenario.name,
+            "station_id": int(row.station_id),
+            "station_name": str(row.station_name),
+            "line_name": str(row.line_name),
+            "betweenness_centrality": float(row.betweenness_centrality),
+            "harmonic_centrality": float(row.harmonic_centrality),
+            "rank_bc": int(row.rank_bc),
+            "rank_hc": int(row.rank_hc),
+        }
         for row in df.itertuples(index=False)
     ]
-    out_con.executemany(
-        """
-        INSERT OR REPLACE INTO station_centrality_result (
-            scenario_id, station_id, station_name, line_name,
-            betweenness_centrality, harmonic_centrality, rank_bc, rank_hc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """,
-        insert_rows,
-    )
+    if insert_rows:
+        res_stmt = sqlite_insert(StationCentralityResult)
+        res_stmt = res_stmt.on_conflict_do_update(
+            index_elements=[
+                StationCentralityResult.scenario_id,
+                StationCentralityResult.station_id,
+            ],
+            set_={
+                "station_name": res_stmt.excluded.station_name,
+                "line_name": res_stmt.excluded.line_name,
+                "betweenness_centrality": res_stmt.excluded.betweenness_centrality,
+                "harmonic_centrality": res_stmt.excluded.harmonic_centrality,
+                "rank_bc": res_stmt.excluded.rank_bc,
+                "rank_hc": res_stmt.excluded.rank_hc,
+            },
+        )
+        out_con.execute(res_stmt, insert_rows)
     out_con.commit()
     print_dim(f"  [{scenario.name}] {len(insert_rows):,} 駅グループを保存")
 
 
-def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list[dict]]:
+def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
     """計算各攝動情境與 baseline 之 Spearman 相關係數與 Top-K Jaccard 相似度並產出摘要報告"""
-    df_all = pd.read_sql_query(
-        "SELECT scenario_id, station_id, station_name, line_name, rank_bc, rank_hc FROM station_centrality_result",
+    df_all = pd.read_sql(
+        select(
+            StationCentralityResult.scenario_id,
+            StationCentralityResult.station_id,
+            StationCentralityResult.station_name,
+            StationCentralityResult.line_name,
+            StationCentralityResult.rank_bc,
+            StationCentralityResult.rank_hc,
+        ),
         out_con,
     )
     if df_all.empty:
@@ -384,8 +423,8 @@ def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list
     ]
 
     # 僅比較各攝動情境與 baseline 之相關係數（符合 OAT 單變量攝動設計）
-    out_con.execute("DELETE FROM correlation_matrix")
-    corr_rows = []
+    out_con.execute(delete(CorrelationMatrix))
+    corr_rows: list[dict[str, object]] = []
     spearman_matrices: dict[str, pd.DataFrame] = {}
 
     for metric_name, rank_col, label in metrics:
@@ -401,16 +440,18 @@ def evaluate_and_report(out_con: sqlite3.Connection) -> tuple[pd.DataFrame, list
                 if s_b == "baseline":
                     continue
                 rho = spearman_mat.loc["baseline", s_b]
-                corr_rows.append((metric_name, "baseline", s_b, round(float(rho), 6)))
+                corr_rows.append(
+                    {
+                        "metric": metric_name,
+                        "scenario_a": "baseline",
+                        "scenario_b": s_b,
+                        "rho": round(float(rho), 6),
+                    }
+                )
                 print(f"  baseline vs. {s_b:14s}: rho = {rho:.4f}")
 
-    out_con.executemany(
-        """
-        INSERT INTO correlation_matrix (metric, scenario_a, scenario_b, rho)
-        VALUES (?, ?, ?, ?)
-    """,
-        corr_rows,
-    )
+    if corr_rows:
+        out_con.execute(insert(CorrelationMatrix), corr_rows)
     out_con.commit()
 
     # Jaccard 相似度 (Top 50)
@@ -533,16 +574,22 @@ def run_sensitivity_pipeline(
         f"{rail_db.name} -> {out_db.name}",
     )
 
-    with sqlite3.connect(rail_db) as rail_con, sqlite3.connect(out_db) as out_con:
-        ensure_sensitivity_schema(out_con)
-        station_info = get_station_info(rail_con, region=region)
+    rail_engine = create_sqlite_engine(rail_db, readonly=True)
+    out_engine = create_sqlite_engine(out_db, foreign_keys=True)
+    try:
+        with rail_engine.connect() as rail_con, out_engine.connect() as out_con:
+            ensure_sensitivity_schema(out_con)
+            station_info = get_station_info(rail_con, region=region)
 
-        for sc in selected_scenarios:
-            run_scenario(
-                sc, rail_con, out_con, station_info, force=force, region=region
-            )
+            for sc in selected_scenarios:
+                run_scenario(
+                    sc, rail_con, out_con, station_info, force=force, region=region
+                )
 
-        evaluate_and_report(out_con)
+            evaluate_and_report(out_con)
+    finally:
+        rail_engine.dispose()
+        out_engine.dispose()
 
     print_done(f"感度分析完了: {out_db}")
     return 0

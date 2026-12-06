@@ -9,7 +9,6 @@ import urllib.error
 
 from download_zip_data import RAW_DATA_DIR, ZipDataset, download_zip_dataset
 
-
 N02_DATASET = ZipDataset(
     name="国土数値情報 N02-24 鉄道データ",
     url="https://nlftp.mlit.go.jp/ksj/gml/data/N02/N02-24/N02-24_GML.zip",

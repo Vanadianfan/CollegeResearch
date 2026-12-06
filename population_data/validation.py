@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import math
-import sqlite3
 from pathlib import Path
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from rail_data.paths import POPULATION_DB_PATH, POPULATION_RAW_ROOT
 from shared.console import print_error, print_ok, print_task_header
 
 from .mesh import fifth_mesh_bounds
-from .schema import connect_database
+from .schema import PopulationMesh, connect_database
 from .source import iter_population_rows
 
 
@@ -26,19 +28,21 @@ def validate_database_against_raw(database: Path, raw_root: Path) -> None:
         raw_count += 1
         raw_sum += row.population
 
-    connection = connect_database(database)
-    try:
+    with connect_database(database) as connection:
         db_count, db_sum = connection.execute(
-            "SELECT COUNT(*), COALESCE(SUM(population), 0) FROM population_mesh"
-        ).fetchone()
+            select(
+                func.count(),
+                func.coalesce(func.sum(PopulationMesh.population), 0),
+            ).select_from(PopulationMesh)
+        ).one()
         if (db_count, db_sum) != (raw_count, raw_sum):
             raise RuntimeError(
                 "人口件数または合計が生データと一致しません: "
                 f"raw=({raw_count}, {raw_sum}), db=({db_count}, {db_sum})"
             )
-        db_codes = {
-            row[0] for row in connection.execute("SELECT mesh_code FROM population_mesh")
-        }
+        db_codes = set(
+            connection.scalars(select(PopulationMesh.mesh_code)).all()
+        )
         if db_codes != raw_codes:
             missing = sorted(raw_codes - db_codes)[:5]
             extra = sorted(db_codes - raw_codes)[:5]
@@ -46,11 +50,14 @@ def validate_database_against_raw(database: Path, raw_root: Path) -> None:
                 f"KEY_CODE 集合が一致しません: missing={missing}, extra={extra}"
             )
         for row in connection.execute(
-            """
-            SELECT mesh_code, primary_mesh_code,
-                   west_lon, south_lat, east_lon, north_lat
-            FROM population_mesh
-            """
+            select(
+                PopulationMesh.mesh_code,
+                PopulationMesh.primary_mesh_code,
+                PopulationMesh.west_lon,
+                PopulationMesh.south_lat,
+                PopulationMesh.east_lon,
+                PopulationMesh.north_lat,
+            )
         ):
             mesh_code = row[0]
             if row[1] != mesh_code[:4]:
@@ -68,8 +75,6 @@ def validate_database_against_raw(database: Path, raw_root: Path) -> None:
                 for value, target in zip(actual, wanted)
             ):
                 raise RuntimeError(f"メッシュ境界が不正です: {mesh_code}")
-    finally:
-        connection.close()
 
     print_ok(
         f"2020年250m人口メッシュ 逆引き検証: {raw_count:,} メッシュ / 総人口 {raw_sum:,} 人"
@@ -90,7 +95,7 @@ def main() -> int:
     print_task_header("人口メッシュ 逆引き検証 (population_data.validation)")
     try:
         validate_database_against_raw(args.database, args.input)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+    except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
         print_error(str(exc))
         return 1
     return 0

@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 import math
-import sqlite3
 from typing import Any
+
+from sqlalchemy import Connection, select
+
+from rail_data.schema.models import (
+    NetworkNode,
+    OperationalLine,
+    OperationalLineStop,
+    RailLine,
+    Station,
+    StationAnchor,
+    ranked_station_anchors_cte,
+)
 
 from .params import DEFAULT_PARAMS, REGION_PREF_CODES, NetworkParams
 
@@ -45,69 +56,72 @@ def calculate_transfer_cost(
 
 
 def get_all_operational_stop_coordinates(
-    connection: sqlite3.Connection,
+    connection: Connection,
     region: str | None = None,
 ) -> dict[int, tuple[float, float, str, str]]:
     """
     載入運營網路所有停靠站 (operational_line_stop) 對應之 N02 物理座標。
     回傳: stop_id -> (lon, lat, stop_name, operational_line_name)
     """
-    where_clause = ""
-    params: tuple[object, ...] = ()
+    stmt = (
+        select(
+            OperationalLineStop.id,
+            NetworkNode.lon,
+            NetworkNode.lat,
+            OperationalLineStop.stop_name,
+            OperationalLine.name,
+        )
+        .join(
+            OperationalLine,
+            OperationalLine.id == OperationalLineStop.operational_line_id,
+        )
+        .join(
+            StationAnchor,
+            StationAnchor.id == OperationalLineStop.station_anchor_id,
+        )
+        .join(NetworkNode, NetworkNode.id == StationAnchor.node_id)
+    )
     if region and region in REGION_PREF_CODES:
-        pref_codes = REGION_PREF_CODES[region]
-        placeholders = ", ".join("?" for _ in pref_codes)
-        where_clause = f"WHERE ols.pref_code IN ({placeholders})"
-        params = pref_codes
+        stmt = stmt.where(
+            OperationalLineStop.pref_code.in_(REGION_PREF_CODES[region])
+        )
 
-    query = f"""
-        SELECT
-            ols.id, n.lon, n.lat, ols.stop_name, ol.name
-        FROM operational_line_stop AS ols
-        JOIN operational_line AS ol ON ol.id = ols.operational_line_id
-        JOIN station_anchor AS a ON a.id = ols.station_anchor_id
-        JOIN network_node AS n ON n.id = a.node_id
-        {where_clause}
-    """
     coords: dict[int, tuple[float, float, str, str]] = {}
-    for row in connection.execute(query, params):
-        coords[row[0]] = (row[1], row[2], row[3], row[4])
+    for stop_id, lon, lat, stop_name, line_name in connection.execute(stmt):
+        coords[stop_id] = (lon, lat, stop_name, line_name)
     return coords
 
 
-def get_all_station_coordinates(connection: sqlite3.Connection) -> dict[int, tuple[float, float, str, str]]:
+def get_all_station_coordinates(
+    connection: Connection,
+) -> dict[int, tuple[float, float, str, str]]:
     """
     載入所有車站之代表坐標 (primary anchor)。
     回傳: station_id -> (lon, lat, station_name, line_name)
     """
-    query = """
-        WITH ranked_anchor AS (
-            SELECT
-                a.node_id,
-                sc.station_id,
-                ROW_NUMBER() OVER (
-                    PARTITION BY sc.station_id
-                    ORDER BY a.is_primary DESC, sc.component_no, a.anchor_no
-                ) AS rank_no
-            FROM station_anchor AS a
-            JOIN station_component AS sc ON sc.id = a.station_component_id
+    ranked_anchor = ranked_station_anchors_cte("ranked_anchor")
+    stmt = (
+        select(
+            Station.id,
+            NetworkNode.lon,
+            NetworkNode.lat,
+            Station.name,
+            RailLine.name,
         )
-        SELECT
-            s.id, n.lon, n.lat, s.name, l.name
-        FROM ranked_anchor AS ra
-        JOIN station AS s ON s.id = ra.station_id
-        JOIN rail_line AS l ON l.id = s.line_id
-        JOIN network_node AS n ON n.id = ra.node_id
-        WHERE ra.rank_no = 1
-    """
-    coords = {}
-    for row in connection.execute(query):
-        coords[row[0]] = (row[1], row[2], row[3], row[4])
+        .select_from(ranked_anchor)
+        .join(Station, Station.id == ranked_anchor.c.station_id)
+        .join(RailLine, RailLine.id == Station.line_id)
+        .join(NetworkNode, NetworkNode.id == ranked_anchor.c.node_id)
+        .where(ranked_anchor.c.rank_no == 1)
+    )
+    coords: dict[int, tuple[float, float, str, str]] = {}
+    for st_id, lon, lat, st_name, line_name in connection.execute(stmt):
+        coords[st_id] = (lon, lat, st_name, line_name)
     return coords
 
 
 def get_transferable_stations(
-    connection: sqlite3.Connection,
+    connection: Connection,
     station_id: int,
     max_distance_m: float | None = None,
     station_coords: dict[int, tuple[float, float, str, str]] | None = None,
@@ -155,7 +169,7 @@ def get_transferable_stations(
 
 
 def get_transferable_station_ids(
-    connection: sqlite3.Connection,
+    connection: Connection,
     station_id: int,
     max_distance_m: float | None = None,
     station_coords: dict[int, tuple[float, float, str, str]] | None = None,

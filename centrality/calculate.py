@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import argparse
 import heapq
-import sqlite3
 import time
 from pathlib import Path
 
+from sqlalchemy import Connection, bindparam, inspect, select, update
+
+from rail_data.schema import (
+    OperationalLineStop,
+    Station,
+    StationAnchor,
+    StationComponent,
+    StationGroup,
+)
 from shared.console import (
     clear_progress,
     print_dim,
@@ -16,6 +24,7 @@ from shared.console import (
     print_task_header,
     render_progress,
 )
+from shared.db import AddColumn, create_sqlite_engine
 from shared.params import DEFAULT_TIME_CUTOFF_S, NetworkParams
 from shared.pathfinding import RailwayGraph
 
@@ -25,68 +34,57 @@ DEFAULT_DB = PROJECT_ROOT / "rail_network.sqlite"
 _UNSET = object()
 
 
-def ensure_centrality_columns(connection: sqlite3.Connection) -> None:
+def ensure_centrality_columns(connection: Connection) -> None:
     """station_group の構造中心性カラムが存在することを確認する。"""
-    cur = connection.cursor()
-    has_op_stop = (
-        cur.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operational_line_stop'"
-        ).fetchone()
-        is not None
-    )
-    if not has_op_stop:
+    inspector = inspect(connection)
+    if not inspector.has_table("operational_line_stop"):
         raise RuntimeError(
             "operational_line_stop table is missing; centrality calculation requires the operational topology."
         )
 
-    sg_columns = {row[1] for row in cur.execute("PRAGMA table_info(station_group)")}
+    sg_columns = {col["name"] for col in inspector.get_columns("station_group")}
+    sg_table = StationGroup.__table__
     if "region" not in sg_columns:
-        cur.execute(
-            "ALTER TABLE station_group ADD COLUMN region TEXT CHECK(region IN ('tokyo', 'kinki'))"
+        connection.execute(
+            AddColumn(
+                sg_table.c.region,
+                check=StationGroup.region.in_(("tokyo", "kinki")),
+            )
         )
     if "betweenness_centrality" not in sg_columns:
-        cur.execute(
-            "ALTER TABLE station_group ADD COLUMN betweenness_centrality REAL DEFAULT 0.0"
-        )
+        connection.execute(AddColumn(sg_table.c.betweenness_centrality))
     if "harmonic_centrality" not in sg_columns:
-        cur.execute(
-            "ALTER TABLE station_group ADD COLUMN harmonic_centrality REAL DEFAULT 0.0"
-        )
+        connection.execute(AddColumn(sg_table.c.harmonic_centrality))
     if "regional_betweenness_centrality" not in sg_columns:
-        cur.execute(
-            "ALTER TABLE station_group ADD COLUMN regional_betweenness_centrality REAL"
-        )
+        connection.execute(AddColumn(sg_table.c.regional_betweenness_centrality))
     if "regional_harmonic_centrality" not in sg_columns:
-        cur.execute(
-            "ALTER TABLE station_group ADD COLUMN regional_harmonic_centrality REAL"
-        )
+        connection.execute(AddColumn(sg_table.c.regional_harmonic_centrality))
     connection.commit()
 
 
 def load_stop_to_group(
-    connection: sqlite3.Connection,
+    connection: Connection,
     region: str | None = None,
 ) -> dict[int, int]:
     """operational_line_stop.id -> station_group.id の対応辞書を読み込む。"""
-    where_clause = ""
-    params: tuple[object, ...] = ()
+    stmt = (
+        select(OperationalLineStop.id, Station.group_id)
+        .join(
+            StationAnchor,
+            StationAnchor.id == OperationalLineStop.station_anchor_id,
+        )
+        .join(
+            StationComponent,
+            StationComponent.id == StationAnchor.station_component_id,
+        )
+        .join(Station, Station.id == StationComponent.station_id)
+        .join(StationGroup, StationGroup.id == Station.group_id)
+    )
     if region in ("tokyo", "kinki"):
-        where_clause = "WHERE sg.region = ?"
-        params = (region,)
+        stmt = stmt.where(StationGroup.region == region)
     return {
         int(stop_id): int(group_id)
-        for stop_id, group_id in connection.execute(
-            f"""
-            SELECT ols.id, s.group_id
-            FROM operational_line_stop AS ols
-            JOIN station_anchor AS a ON a.id = ols.station_anchor_id
-            JOIN station_component AS sc ON sc.id = a.station_component_id
-            JOIN station AS s ON s.id = sc.station_id
-            JOIN station_group AS sg ON sg.id = s.group_id
-            {where_clause}
-            """,
-            params,
-        )
+        for stop_id, group_id in connection.execute(stmt)
     }
 
 
@@ -232,7 +230,7 @@ def compute_group_centralities(
 
 
 def _compute_and_write_regional(
-    connection: sqlite3.Connection,
+    connection: Connection,
     params: NetworkParams,
     time_cutoff_s: float | None,
     reg: str,
@@ -247,16 +245,27 @@ def _compute_and_write_regional(
     )
     target_group_ids = sorted(set(stop_to_group.values()))
     group_rows = [
-        (reg_gbc.get(gid, 0.0), reg_ghc.get(gid, 0.0), gid) for gid in target_group_ids
+        {
+            "b_id": gid,
+            "regional_betweenness_centrality": reg_gbc.get(gid, 0.0),
+            "regional_harmonic_centrality": reg_ghc.get(gid, 0.0),
+        }
+        for gid in target_group_ids
     ]
-    connection.executemany(
-        """
-        UPDATE station_group
-        SET regional_betweenness_centrality = ?, regional_harmonic_centrality = ?
-        WHERE id = ?
-        """,
-        group_rows,
-    )
+    if group_rows:
+        connection.execute(
+            update(StationGroup)
+            .where(StationGroup.id == bindparam("b_id"))
+            .values(
+                regional_betweenness_centrality=bindparam(
+                    "regional_betweenness_centrality"
+                ),
+                regional_harmonic_centrality=bindparam(
+                    "regional_harmonic_centrality"
+                ),
+            ),
+            group_rows,
+        )
     return len(group_rows)
 
 
@@ -279,42 +288,55 @@ def calculate_and_update_centrality(
 
     params = NetworkParams(time_cutoff_s=time_cutoff_s)
     region_filter = region if region in ("tokyo", "kinki") else None
-    with sqlite3.connect(db_file) as con:
-        ensure_centrality_columns(con)
+    engine = create_sqlite_engine(db_file, foreign_keys=True)
+    try:
+        with engine.connect() as con:
+            ensure_centrality_columns(con)
 
-        if region_filter is None:
-            print_section("全国群組中心性 (all)")
-            graph = RailwayGraph(con, params=params, region=None)
-            all_stop_to_group = load_stop_to_group(con, region=None)
-            gbc, ghc = compute_group_centralities(
-                graph, all_stop_to_group, time_cutoff_s=time_cutoff_s
+            if region_filter is None:
+                print_section("全国群組中心性 (all)")
+                graph = RailwayGraph(con, params=params, region=None)
+                all_stop_to_group = load_stop_to_group(con, region=None)
+                gbc, ghc = compute_group_centralities(
+                    graph, all_stop_to_group, time_cutoff_s=time_cutoff_s
+                )
+                all_group_ids = list(con.scalars(select(StationGroup.id)).all())
+                if all_group_ids:
+                    con.execute(
+                        update(StationGroup)
+                        .where(StationGroup.id == bindparam("b_id"))
+                        .values(
+                            betweenness_centrality=bindparam(
+                                "betweenness_centrality"
+                            ),
+                            harmonic_centrality=bindparam("harmonic_centrality"),
+                        ),
+                        [
+                            {
+                                "b_id": gid,
+                                "betweenness_centrality": gbc.get(gid, 0.0),
+                                "harmonic_centrality": ghc.get(gid, 0.0),
+                            }
+                            for gid in all_group_ids
+                        ],
+                    )
+
+                con.execute(
+                    update(StationGroup).values(
+                        regional_betweenness_centrality=None,
+                        regional_harmonic_centrality=None,
+                    )
+                )
+
+            target_regions = (
+                ("tokyo", "kinki") if region_filter is None else (region_filter,)
             )
-            all_group_ids = [
-                row[0] for row in con.execute("SELECT id FROM station_group")
-            ]
-            con.executemany(
-                """
-                UPDATE station_group
-                SET betweenness_centrality = ?, harmonic_centrality = ?
-                WHERE id = ?
-                """,
-                [(gbc.get(gid, 0.0), ghc.get(gid, 0.0), gid) for gid in all_group_ids],
-            )
+            for reg in target_regions:
+                _compute_and_write_regional(con, params, time_cutoff_s, reg)
 
-            con.execute(
-                """
-                UPDATE station_group
-                SET regional_betweenness_centrality = NULL, regional_harmonic_centrality = NULL
-                """
-            )
-
-        target_regions = (
-            ("tokyo", "kinki") if region_filter is None else (region_filter,)
-        )
-        for reg in target_regions:
-            _compute_and_write_regional(con, params, time_cutoff_s, reg)
-
-        con.commit()
+            con.commit()
+    finally:
+        engine.dispose()
     print_done(f"構造中心性を保存しました: {db_file}")
 
 
