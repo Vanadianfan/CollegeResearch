@@ -11,8 +11,9 @@ from sqlalchemy import Connection, insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from rail_data.paths import ECONOMIC_DB_PATH, ECONOMIC_RAW_ROOT
-from shared.console import print_done, print_task_header
+from shared.console import print_done, print_error, print_task_header
 from shared.db import create_sqlite_engine, set_user_version
+from shared.preflight import check_economic_build_inputs
 
 from .economic_schema import (
     ECONOMIC_SCHEMA_VERSION,
@@ -33,20 +34,20 @@ from .mesh import fourth_mesh_bounds
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "e-Stat 令和3年経済センサス-活動調査 500mメッシュを SQLite に整理します。"
+            "將 e-Stat 2021 年經濟普查活動調查 500 公尺網格資料建置為 SQLite 資料庫。"
         )
     )
     parser.add_argument(
         "--input",
         type=Path,
         default=ECONOMIC_RAW_ROOT,
-        help="tblT001162H*.zip を置いたディレクトリ",
+        help="存放 tblT001162H*.zip 的原始資料目錄",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=ECONOMIC_DB_PATH,
-        help="出力 SQLite（成功時に既存ファイルを原子的に置換）",
+        help="輸出 SQLite 資料庫路徑（預設：economic_mesh.sqlite，成功後以原子替換更新）",
     )
     return parser.parse_args()
 
@@ -106,7 +107,8 @@ def populate(connection: Connection, raw_root: Path) -> tuple[int, int]:
 
 
 def build_economic_database(raw_root: Path, output_path: Path) -> None:
-    print_task_header("500m 経済センサスメッシュDB構築 (population_data.build_economic)")
+    check_economic_build_inputs(raw_root)
+    print_task_header("500 公尺經濟普查網格資料庫建置 (population_data.build_economic)")
     input_path = raw_root.expanduser().resolve()
     output = output_path.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -127,9 +129,9 @@ def build_economic_database(raw_root: Path, output_path: Path) -> None:
         validate_economic_database_against_raw(temp_path, input_path)
         os.replace(temp_path, output)
         print_done(
-            f"SQLite 作成完了: {output} "
-            f"({count:,} メッシュ / 総従業者数 {employees_sum:,} 人 / "
-            f"元ZIP {len(economic_archives(input_path)):,} 件)"
+            f"經濟普查網格資料庫建置完成：{output} "
+            f"（{count:,} 網格｜總從業人數 {employees_sum:,} 人｜"
+            f"原始 ZIP {len(economic_archives(input_path)):,} 件）"
         )
     except Exception:
         temp_path.unlink(missing_ok=True)
@@ -141,7 +143,7 @@ def main() -> int:
     try:
         build_economic_database(args.input, args.output)
     except (OSError, ValueError, RuntimeError, SQLAlchemyError) as exc:
-        print(f"[ERROR] {exc}")
+        print_error(str(exc))
         return 1
     return 0
 

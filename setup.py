@@ -17,39 +17,39 @@ DATA_SETUP = SCRIPTS_DIR / "download_raw_data.py"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="研究プロジェクトの Python 環境と生データを初期化します。"
+        description="初始化研究專案的 Python 虛擬環境與原始資料。"
     )
     parser.add_argument(
         "--recreate-venv",
         action="store_true",
-        help="既存の .venv を削除して再作成します。",
+        help="刪除既有 .venv 並重新建立。",
     )
     parser.add_argument(
         "--skip-dependencies",
         action="store_true",
-        help="requirements.txt のインストールを省略します。",
+        help="略過安裝 requirements.txt 套件。",
     )
     parser.add_argument(
         "--skip-data",
         action="store_true",
-        help="生データのダウンロードを省略します。",
+        help="略過下載原始資料。",
     )
     parser.add_argument(
         "--dataset",
         action="append",
         choices=("n02", "s12", "population", "economic", "ekidata"),
-        help="取得するデータ。複数回指定可。省略時は n02、s12、population、economic。",
+        help="指定下載資料集，可重複指定。預設下載 n02、s12、population、economic。",
     )
     parser.add_argument(
         "--force-download",
         action="store_true",
-        help="既存の対象生データを再ダウンロードして置換します。",
+        help="重新下載並覆寫既有原始資料。",
     )
     parser.add_argument(
         "--ekidata-cookie",
         default=os.environ.get("EKIDATA_COOKIE"),
         metavar="COOKIE",
-        help="駅データ.jp のログイン Cookie。環境変数でも指定できます。",
+        help="駅データ.jp 登入 Cookie（亦可透過環境變數指定）。",
     )
     return parser.parse_args()
 
@@ -76,7 +76,7 @@ def setup_venv(args: argparse.Namespace) -> None:
 
 def setup_data(args: argparse.Namespace) -> None:
     if args.skip_data:
-        print("\n[SKIP] 生データの初期化を省略しました。")
+        print("\n[SKIP] 已略過原始資料下載。")
         return
 
     command = [str(initialized_python()), str(DATA_SETUP)]
@@ -97,15 +97,15 @@ def main() -> int:
         setup_venv(args)
         setup_data(args)
     except (OSError, subprocess.CalledProcessError) as exc:
-        print(f"\n[ERROR] 初期化に失敗しました: {exc}", file=sys.stderr)
+        print(f"\n[ERROR] 初始化失敗：{exc}", file=sys.stderr)
         return 1
 
-    print("\n初期化が完了しました。")
+    print("\n專案環境初始化完成。")
     if sys.platform == "win32":
-        print(r"仮想環境を有効化: .venv\Scripts\activate")
+        print(r"啟用虛擬環境：.venv\Scripts\activate")
     else:
-        print("仮想環境を有効化: source .venv/bin/activate")
-    print("DB を作成: python -m rail_data.build.main")
+        print("啟用虛擬環境：source .venv/bin/activate")
+    print("建置鐵路網路資料庫：python -m rail_data.build.main")
     return 0
 
 

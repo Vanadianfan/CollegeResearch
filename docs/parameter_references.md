@@ -1,6 +1,6 @@
 # 鐵路網模型參數參照來源與差異對照表
 
-本文件整理鐵路網路徑探索、中心性模型以及車站周邊人口距離衰減模型中各項基準參數的外部文獻依據、官方手冊規範，以及現行設定與官方標準之差異分析，供判定是否調整參數。
+本文件整理鐵路網路徑探索、結構中心性、車站組迂迴成本（網路調和效率損失）以及周邊人口距離衰減模型中各項基準參數的外部文獻依據、官方手冊規範，以及現行設定與官方標準之差異分析，供判定是否調整參數。
 
 ---
 
@@ -20,6 +20,8 @@
 | **周邊人口距離衰減函數 $w(d)$** | **負指數型**<br>$\exp(-d / \lambda)$ | **負指數型**<br>$e^{-\beta d}$ | • 空間互動最大熵理論（Wilson, 1971）<br>• 大眾運輸步行可達性實證研究（Zhao et al., 2003） | • [A. G. Wilson (1971): A Family of Spatial Interaction Models, and Associated Developments (*Environment and Planning*, Vol. 3, pp. 1–32)](https://doi.org/10.1068/a030001)（最大熵原理下空間距離阻抗呈負指數型）<br>• [F. Zhao, L.-F. Chow, M.-T. Li, I. Ubaka, A. Gan (2003): Forecasting Transit Walk Accessibility: Regression Model Alternative to Buffer Method (*Transportation Research Record*, Vol. 1835, pp. 34–41)](https://doi.org/10.3141/1835-05)（證實負指數距離衰減優於固定圓形緩衝區） |
 | **人口距離衰減基準距離 $\lambda$** | **800 m**<br>($\beta = 0.00125\text{ m}^{-1}$) | **800 m**<br>(國際實證約 769 m) | • 國土交通省《都市構造の評価に関するハンドブック》・《立地適正化計画作成の手引き》（鐵路車站標準徒歩圏 800 m）<br>• 大眾運輸步行衰減實證值（$\beta \approx 0.0013\text{ m}^{-1}$） | • [國土交通省：都市構造の評価に関するハンドブック（平成26年）](https://www.mlit.go.jp/toshi/toshi_gaiyo_tk_000049.html)<br>• [國土交通省：立地適正化計画作成の手引き（公共交通徒歩圏 800m）](https://www.mlit.go.jp/toshi/city_plan/toshi_city_plan_tk_000035.html)<br>• [F. Zhao et al. (2003), *Transportation Research Record*, Vol. 1835](https://doi.org/10.3141/1835-05)（實證擬合 $\beta \approx 0.0013\text{ m}^{-1}$，換算特徵距離 $1/\beta \approx 769\text{ m}$） |
 | **人口網格最大探索半徑 $R_{\max}$** | **3,000 m**<br>(可變參數，預設 3 km) | **800 m（徒歩圏）**<br>**2,000～3,000 m（自転車圏）** | • 國土交通省《大都市交通センサス》端末交通手段（徒歩圏 800 m～1 km、自転車圏 2～3 km）<br>• 總務省統計局 250 m 地域網格邊界平滑收斂需求 | • [國土交通省：大都市交通センサス（端末交通手段・駅勢圏）](https://www.mlit.go.jp/sogoseisaku/transport/sosei_transport_tk_000035.html)<br>• [總務省統計局：令和2年国勢調査 地域メッシュ統計（250mメッシュ T001142）](https://www.e-stat.go.jp/)（$\lambda = 800\text{ m}$ 時，3,000 m 處權重已自然衰減至 $e^{-3.75} \approx 2.35\%$） |
+| **迂迴脆弱度綜合指標 $\Delta E(G_k)$** | **網路調和效率損失**<br>（排除起訖為 $G_k$ 之純中繼 OD，$T_{\text{cutoff}} = 120\text{ min}$） | **全域效率損失 $\Delta E$**<br>（Latora & Marchiori 指標） | • 複雜網路全域效率與節點移除脆弱度理論（Latora & Marchiori, 2001, 2005）<br>• 軌道交通系統抗毀性與脆弱度評估綜述（Mattsson & Jenelius, 2015） | • [V. Latora & M. Marchiori (2001): Efficient Behavior of Small-World Networks (*Physical Review Letters*, Vol. 87, 198701)](https://doi.org/10.1103/PhysRevLett.87.198701)（以波士頓地鐵網實證 $1/d_{ij}$ 效率定義，自然處理斷鏈 $1/\infty = 0$）<br>• [V. Latora & M. Marchiori (2005): Vulnerability and protection of infrastructure networks (*Physical Review E*, Vol. 71, 015103(R))](https://doi.org/10.1103/PhysRevE.71.015103)（確立節點移除效率損失 $\Delta E$ 作為基礎設施關鍵度指標）<br>• [L.-G. Mattsson & E. Jenelius (2015): Vulnerability and resilience of transport systems (*Transportation Research Part A*, Vol. 81, pp. 16–34)](https://doi.org/10.1016/j.tra.2015.06.002) |
+| **車站組移除拓撲規則** | **車站組全部 `station_anchor` 及端點連接之物理 `graph_edge` 同步失效** | **節點刪除（含相連邊）** | • 軌道交通網路節點失效模擬標準（含物理共用軌段之通過列車阻斷） | • 透過 `operational_edge_has_graph_edge` 連動失效經過該車站組實體軌段之快速／直通邊，模擬車站全面封鎖或災害運休情境；並輔以 600 m 既有步行轉乘邊反映周邊替代韌性。 |
 
 ---
 
@@ -53,3 +55,12 @@
   - 透過將衰減尺度 $\lambda$ 錨定在官方標準 **800 m**、同時將探索上限延伸至 **3,000 m**，既讓 800 m 內的徒歩圏人口成為核心主體（$w = 1.00 \sim 0.368$），又平滑納入了 1～3 km 的自転車駅勢圏，並在 3,000 m 處自然收斂至僅剩 $2.35\%$ 權重。
 - **判定建議**：
   - **建議維持 $R_{\max} = 3,000\text{ m}$、$\lambda = 800\text{ m}$ 為基準設定**，並在後續分析中利用可變參數針對 $R_{\max}$ 與 $\lambda$ 補做敏感度檢查。
+
+### ④ 迂迴成本之純中繼 OD 範圍與時間上限（現行排除 $G_s = G_k, G_t = G_k$ ＋ 120 分鐘 vs 經典全域 $\Delta E$）
+- **經典文獻使用方式**：原始 Latora & Marchiori (2005) 的全域效率損失常將「以被移除節點 $v$ 自身為起點或終點」的 OD 對也留在分母與損失中，且不設時間上限。
+- **現行模型設定值**：僅計算東京圈與近畿圈獨立子圖，套用 $T_{\text{cutoff}} = 120\text{ 分鐘}$，並**排除起訖點為被移除車站組 $G_k$ 本身的 OD**（僅評估其餘車站組間之 $P_0(G_k)$），同時將超過 120 分鐘者與拓撲斷鏈者拆分為兩個獨立欄位紀錄。
+- **數值差異成因**：
+  - 若計入 $G_k$ 自身作為起訖點的 OD，高可達性大站會單純因「失去自己」而獲得高分，造成迂迴指標與調和中心性（`regional_harmonic_centrality`）高度共線，違背本研究四項指標相互獨立之前提。
+  - 排除自身起訖 OD 後，$\Delta E(G_k)$ 純粹刻畫該車站組作為**通道與轉乘中繼點**的不可替代性；配合 `regional_detour_time_s`、`regional_cutoff_loss_ratio` 與 `regional_disconnect_ratio` 拆解欄位，即可同時區分「繞遠路」與「單線斷鏈」兩種不同脆弱型態。
+- **判定建議**：
+  - **建議維持現行純中繼 $P_0(G_k)$ 與 $T_{\text{cutoff}} = 120\text{ 分鐘}$ 定義**，使迂迴成本與區域中心性維持相同空間與時間尺度，並最大化對「潛在脆弱型」車站的鑑別力。

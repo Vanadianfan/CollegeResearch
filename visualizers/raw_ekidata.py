@@ -14,6 +14,7 @@ from matplotlib.collections import LineCollection
 from matplotlib.colors import ListedColormap
 
 from rail_data.paths import RAW_DATA_ROOT
+from shared.preflight import check_raw_ekidata_inputs
 
 JAPANESE_FONT_PATH = Path("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc")
 JAPANESE_FONT = font_manager.FontProperties(fname=JAPANESE_FONT_PATH)
@@ -38,17 +39,17 @@ REQUIRED_COLUMNS = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="駅データ.jp の路線と駅をインタラクティブ表示します。"
+        description="互動式顯示駅データ.jp 的鐵道路線與車站。"
     )
     parser.add_argument(
         "--data-dir",
         type=Path,
-        help="station/line/join CSV があるディレクトリ",
+        help="存放 station/line/join CSV 檔案的資料夾路徑",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        help="GUI を開かず画像として保存するパス",
+        help="不開啟視窗，直接另存為圖片的檔案路徑",
     )
     return parser.parse_args()
 
@@ -57,7 +58,7 @@ def locate_data_dir(explicit_path: Path | None) -> Path:
     if explicit_path is not None:
         data_dir = explicit_path.expanduser().resolve()
         if not data_dir.is_dir():
-            raise FileNotFoundError(f"データディレクトリが見つかりません: {data_dir}")
+            raise FileNotFoundError(f"找不到資料目錄：{data_dir}")
         return data_dir
 
     candidates = [
@@ -70,8 +71,8 @@ def locate_data_dir(explicit_path: Path | None) -> Path:
     ]
     if not candidates:
         raise FileNotFoundError(
-            "station*free.csv、line*free.csv、join*.csv を含む"
-            "駅データ.jp ディレクトリが見つかりません。"
+            "找不到包含 station*free.csv、line*free.csv、join*.csv 的"
+            "駅データ.jp 資料目錄。"
         )
     return candidates[0]
 
@@ -79,7 +80,7 @@ def locate_data_dir(explicit_path: Path | None) -> Path:
 def latest_csv(data_dir: Path, pattern: str) -> Path:
     paths = sorted(data_dir.glob(pattern))
     if not paths:
-        raise FileNotFoundError(f"{data_dir} に {pattern} が見つかりません。")
+        raise FileNotFoundError(f"在 {data_dir} 中找不到 {pattern}。")
     return paths[-1]
 
 
@@ -87,7 +88,7 @@ def require_columns(frame: pd.DataFrame, kind: str, path: Path) -> None:
     missing = REQUIRED_COLUMNS[kind] - set(frame.columns)
     if missing:
         names = ", ".join(sorted(missing))
-        raise ValueError(f"{path.name} に必要な列がありません: {names}")
+        raise ValueError(f"{path.name} 缺少必要欄位：{names}")
 
 
 def load_data(data_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -123,9 +124,9 @@ def load_data(data_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]
     joins = joins.dropna(subset=["lon1", "lat1", "lon2", "lat2"])
 
     print(
-        f"読込: {station_path.name} / {line_path.name} / {join_path.name}\n"
-        f"運用中: {len(lines):,} 路線, {len(stations):,} 駅, "
-        f"{len(joins):,} 区間"
+        f"已載入：{station_path.name}｜{line_path.name}｜{join_path.name}\n"
+        f"營運中：{len(lines):,} 條路線｜{len(stations):,} 座車站｜"
+        f"{len(joins):,} 個站間區間"
     )
     return stations, lines, joins
 
@@ -263,13 +264,14 @@ def create_visualization(
 
 def main() -> None:
     args = parse_args()
+    check_raw_ekidata_inputs(args.data_dir)
     data_dir = locate_data_dir(args.data_dir)
     stations, lines, joins = load_data(data_dir)
     fig = create_visualization(stations, lines, joins)
 
     if args.output is not None:
         fig.savefig(args.output, dpi=180, bbox_inches="tight")
-        print(f"保存: {args.output}")
+        print(f"已儲存圖片：{args.output}")
     else:
         plt.show()
 

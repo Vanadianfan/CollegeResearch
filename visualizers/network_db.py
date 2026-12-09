@@ -61,6 +61,7 @@ from shared.db import (
     get_user_version,
 )
 from shared.params import classify_pref_region
+from shared.preflight import check_network_visualizer_inputs
 
 
 @dataclass
@@ -72,45 +73,45 @@ class CheckResult:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="檢查 rail_network.sqlite，並輸出可縮放的鐵道路網 HTML。"
+        description="驗證 rail_network.sqlite 並輸出可縮放互動的鐵路網路視覺化 HTML。"
     )
     parser.add_argument(
         "database",
         nargs="?",
         type=Path,
         default=PROJECT_ROOT / "rail_network.sqlite",
-        help="rail_data.build.main 產生的 SQLite",
+        help="由 rail_data.build.main 建置之鐵路網路資料庫（預設：rail_network.sqlite）",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        help="HTML出力パス（既定: <database>_visualizer.html）",
+        help="HTML 輸出路徑（預設：<database>_visualizer.html）",
     )
     parser.add_argument(
         "--line-id",
         action="append",
         type=int,
-        help="指定した rail_line.id のみ出力（複数指定可）",
+        help="僅輸出指定的 rail_line.id（可重複指定）",
     )
     parser.add_argument(
         "--check-only",
         action="store_true",
-        help="SQLiteの検証のみ行い、HTMLは出力しない",
+        help="僅驗證資料庫完整性，不產生 HTML",
     )
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="警告もエラーとして扱う",
+        help="將警告也視為錯誤",
     )
     parser.add_argument(
         "--open",
         action="store_true",
-        help="出力後に既定のブラウザで開く",
+        help="輸出完成後自動以預設瀏覽器開啟",
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="全検査項目と警告の詳細メタデータを個別表示する",
+        help="逐項顯示所有驗證結果與警告明細",
     )
     return parser.parse_args()
 
@@ -127,15 +128,15 @@ def validate_database(connection: Connection) -> list[CheckResult]:
         return [
             CheckResult(
                 "ERROR",
-                f"DB schema version={schema_version}；最新版は {SCHEMA_VERSION} です。"
-                " rail_data.build.main で再構築してください。",
+                f"資料庫結構版本={schema_version}（最新版本為 {SCHEMA_VERSION}），"
+                "請執行 rail_data.build.main 重新建置。",
             )
         ]
     missing = sorted(REQUIRED_TABLES - table_names(connection))
     if missing:
         return [
             CheckResult(
-                "ERROR", f"必要なテーブルが不足しています: {', '.join(missing)}"
+                "ERROR", f"缺少必要資料表：{', '.join(missing)}"
             )
         ]
     inspector = inspect(connection)
@@ -144,7 +145,7 @@ def validate_database(connection: Connection) -> list[CheckResult]:
         return [
             CheckResult(
                 "ERROR",
-                "station に source_id がありません。最新版の build で再構築してください。",
+                "station 資料表缺少 source_id 欄位，請以最新版建置程式重建。",
             )
         ]
     group_columns = {
@@ -154,7 +155,7 @@ def validate_database(connection: Connection) -> list[CheckResult]:
         return [
             CheckResult(
                 "ERROR",
-                "station_group に passengers がありません。最新版の build で再構築してください。",
+                "station_group 資料表缺少 passengers 欄位，請以最新版建置程式重建。",
             )
         ]
 
@@ -163,11 +164,11 @@ def validate_database(connection: Connection) -> list[CheckResult]:
         results.append(
             CheckResult(
                 "ERROR",
-                f"外部キー整合性エラー {len(foreign_keys)}件（先頭: {foreign_keys[0]}）",
+                f"外鍵參照完整性錯誤共 {len(foreign_keys)} 筆（首筆：{foreign_keys[0]}）",
             )
         )
     else:
-        results.append(CheckResult("OK", "外部キー整合性検証正常"))
+        results.append(CheckResult("OK", "外鍵參照完整性驗證通過"))
 
     blank_source_ids = int(
         connection.scalar(
@@ -180,9 +181,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if blank_source_ids else "OK",
-            f"station.source_id 空値 {blank_source_ids}件"
+            f"station.source_id 空值共 {blank_source_ids} 筆"
             if blank_source_ids
-            else "station 原始 source 番号確認完了",
+            else "車站原始 source_id 驗證通過",
         )
     )
 
@@ -202,9 +203,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if invalid_coords else "OK",
-            f"ノード座標範囲異常 {invalid_coords}件"
+            f"節點座標超出合理範圍共 {invalid_coords} 筆"
             if invalid_coords
-            else "ノード座標範囲正常",
+            else "節點座標範圍驗證通過",
         )
     )
 
@@ -230,9 +231,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if edge_distance_errors else "OK",
-            f"graph_edge 距離合計不整合 {edge_distance_errors}件"
+            f"graph_edge 距離加總不符共 {edge_distance_errors} 筆"
             if edge_distance_errors
-            else "graph_edge 距離合計一致",
+            else "graph_edge 距離加總驗證通過",
         )
     )
 
@@ -240,9 +241,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if chain_errors else "OK",
-            f"graph_edge 線分順序・方向不整合 {chain_errors}件"
+            f"graph_edge 原子線段順序或方向不符共 {chain_errors} 筆"
             if chain_errors
-            else "graph_edge 線分順序・方向一致",
+            else "graph_edge 原子線段順序與方向一致",
         )
     )
 
@@ -267,9 +268,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if connection_distance_errors else "OK",
-            f"station_connection 距離計算式不整合 {connection_distance_errors}件"
+            f"station_connection 距離公式不符共 {connection_distance_errors} 筆"
             if connection_distance_errors
-            else "station_connection 距離計算式一致",
+            else "station_connection 距離公式一致",
         )
     )
 
@@ -277,9 +278,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if connection_path_errors else "OK",
-            f"station_connection_has_graph_edge 経路不連続 {connection_path_errors}件"
+            f"station_connection_has_graph_edge 路徑不連續共 {connection_path_errors} 筆"
             if connection_path_errors
-            else "station_connection_has_graph_edge 経路連続性正常",
+            else "station_connection_has_graph_edge 路徑連續性正常",
         )
     )
 
@@ -310,9 +311,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
         results.append(
             CheckResult(
                 "ERROR" if forbidden_directions else "OK",
-                f"station_connection 単向制約違反 {forbidden_directions}件"
+                f"station_connection 違反單向限制共 {forbidden_directions} 筆"
                 if forbidden_directions
-                else "station_connection 単向制約正常",
+                else "station_connection 單向限制正常",
             )
         )
 
@@ -346,11 +347,11 @@ def validate_database(connection: Connection) -> list[CheckResult]:
         results.append(
             CheckResult(
                 "ERROR" if directional_errors else "OK",
-                "有向 station_connection 不完全: "
-                f"direction不正={invalid_connection_directions}, "
-                f"逆方向欠落={missing_reverse_connections}"
+                "有向 station_connection 不完整："
+                f"direction 異常={invalid_connection_directions}、"
+                f"缺少反向={missing_reverse_connections}"
                 if directional_errors
-                else "station_connection 双方向走査可能",
+                else "station_connection 雙向走訪完整",
             )
         )
 
@@ -405,9 +406,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if internal_station_rows else "OK",
-            f"station_connection 途中駅通過不整合 {len(internal_station_rows)}件"
+            f"station_connection 異常穿越中途車站共 {len(internal_station_rows)} 筆"
             if internal_station_rows
-            else "station_connection 途中駅非通過正常",
+            else "station_connection 未穿越中途車站檢查正常",
             [
                 f"connection_id={row[0]}, node_id={row[1]}, anchor_id={row[2]}"
                 for row in internal_station_rows[:20]
@@ -466,9 +467,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "WARN" if missing_anchors else "OK",
-            f"アンカー未設定の駅 {missing_anchors}件"
+            f"尚未配對車站錨點之車站共 {missing_anchors} 筆"
             if missing_anchors
-            else "全駅アンカー設定確認完了",
+            else "全車站錨點配對驗證通過",
             missing_anchor_details,
         )
     )
@@ -508,9 +509,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "WARN" if topology_errors else "OK",
-            f"分岐分類と次数の不整合 {topology_errors}件"
+            f"分支節點分類與度數不符共 {topology_errors} 筆"
             if topology_errors
-            else "分岐分類と次数整合完了",
+            else "分支節點分類與度數驗證通過",
         )
     )
 
@@ -525,9 +526,9 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "WARN" if blank_group_names else "OK",
-            f"表示名が空の駅グループ {blank_group_names}件"
+            f"顯示名稱為空之車站組共 {blank_group_names} 筆"
             if blank_group_names
-            else "駅グループ表示名確認完了",
+            else "車站組顯示名稱驗證通過",
         )
     )
 
@@ -548,12 +549,12 @@ def validate_database(connection: Connection) -> list[CheckResult]:
     results.append(
         CheckResult(
             "ERROR" if invalid_passenger_groups else "OK",
-            f"station_group.passengers に負数 {invalid_passenger_groups} 件"
+            f"station_group.passengers 出現負數共 {invalid_passenger_groups} 筆"
             if invalid_passenger_groups
             else (
-                "2024年乗降客数: "
-                f"利用可能 {available_passenger_groups} 組 / "
-                f"欠測 {missing_passenger_groups} 組"
+                "2024 年進出站人次："
+                f"可用 {available_passenger_groups:,} 組｜"
+                f"缺值 {missing_passenger_groups:,} 組"
             ),
         )
     )
@@ -601,10 +602,10 @@ def validate_database(connection: Connection) -> list[CheckResult]:
             if (op_line_count == 0 or op_stop_count == 0 or op_edge_count == 0)
             else "OK",
             (
-                f"運営路線ネットワーク確認完了: {op_line_count} 路線 / "
-                f"{op_stop_count} 停車駅 / {op_edge_count} 接続 "
-                f"(地域別駅グループ 首都圏={region_group_counts.get('tokyo', 0)}組/{len(region_line_counts['tokyo'])}路線, "
-                f"近畿圏={region_group_counts.get('kinki', 0)}組/{len(region_line_counts['kinki'])}路線)"
+                f"運行系統網路驗證通過：{op_line_count:,} 條運行系統｜"
+                f"{op_stop_count:,} 個停靠站｜{op_edge_count:,} 條運行邊"
+                f"（區域車站組：東京圈={region_group_counts.get('tokyo', 0):,}組/{len(region_line_counts['tokyo'])}系統，"
+                f"近畿圈={region_group_counts.get('kinki', 0):,}組/{len(region_line_counts['kinki'])}系統）"
             ),
         )
     )
@@ -1026,10 +1027,11 @@ def load_visual_data(
             _group_col("midpoint_lat"),
             _group_col("residents"),
             _group_col("employees"),
-            _group_col("betweenness_centrality"),
-            _group_col("harmonic_centrality"),
             _group_col("regional_betweenness_centrality"),
             _group_col("regional_harmonic_centrality"),
+            _group_col("regional_efficiency_loss"),
+            _group_col("regional_detour_time_s"),
+            _group_col("regional_disconnect_ratio"),
             Station.line_id,
             RailLine.name,
             NetworkNode.topology_type,
@@ -1063,17 +1065,24 @@ def load_visual_data(
             "group_midpoint_lat": None if row[13] is None else round(float(row[13]), 8),
             "residents": None if row[14] is None else round(float(row[14]), 1),
             "employees": None if row[15] is None else round(float(row[15]), 1),
-            "group_betweenness": None if row[16] is None else round(float(row[16]), 6),
-            "group_harmonic": None if row[17] is None else round(float(row[17]), 6),
             "group_regional_betweenness": None
+            if row[16] is None
+            else round(float(row[16]), 6),
+            "group_regional_harmonic": None
+            if row[17] is None
+            else round(float(row[17]), 6),
+            "group_regional_efficiency_loss": None
             if row[18] is None
             else round(float(row[18]), 6),
-            "group_regional_harmonic": None
+            "group_regional_detour_time_s": None
             if row[19] is None
-            else round(float(row[19]), 6),
-            "line": row[20],
-            "line_name": row[21],
-            "topology": row[22],
+            else round(float(row[19]), 1),
+            "group_regional_disconnect_ratio": None
+            if row[20] is None
+            else round(float(row[20]), 6),
+            "line": row[21],
+            "line_name": row[22],
+            "topology": row[23],
         }
         for row in connection.execute(station_stmt)
     ]
@@ -2318,27 +2327,37 @@ canvas.dragging { cursor: grabbing; }
   }
 
   function formatGroupCentralityLines(station) {
-    if (currentRegion === "tokyo" || currentRegion === "kinki") {
-      const label = regionLabel(currentRegion);
-      if (
-        station.region === currentRegion
-        && station.group_regional_betweenness !== null
-        && station.group_regional_betweenness !== undefined
-      ) {
-        return [
-          `駅グループ媒介中心性（${label}）：${Number(station.group_regional_betweenness).toExponential(4)}`,
-          `駅グループ調和中心性（${label}）：${Number(station.group_regional_harmonic).toExponential(4)}`,
-        ];
-      }
+    const targetRegion = (currentRegion === "tokyo" || currentRegion === "kinki")
+      ? currentRegion
+      : station.region;
+    if (targetRegion !== "tokyo" && targetRegion !== "kinki") {
       return [];
     }
-    if (station.group_betweenness !== null && station.group_betweenness !== undefined) {
-      return [
-        `駅グループ媒介中心性（全国）：${Number(station.group_betweenness).toExponential(4)}`,
-        `駅グループ調和中心性（全国）：${Number(station.group_harmonic || 0).toExponential(4)}`,
-      ];
+    if (station.region !== targetRegion) {
+      return [];
     }
-    return [];
+    const label = regionLabel(targetRegion);
+    const lines = [];
+    if (
+      station.group_regional_betweenness !== null
+      && station.group_regional_betweenness !== undefined
+    ) {
+      lines.push(
+        `駅グループ媒介中心性（${label}）：${Number(station.group_regional_betweenness).toExponential(4)}`,
+        `駅グループ調和中心性（${label}）：${Number(station.group_regional_harmonic).toExponential(4)}`,
+      );
+    }
+    if (
+      station.group_regional_efficiency_loss !== null
+      && station.group_regional_efficiency_loss !== undefined
+    ) {
+      lines.push(
+        `迂回効率損失 ΔE（${label}）：${Number(station.group_regional_efficiency_loss).toFixed(6)}`,
+        `平均迂回増分（${label}）：+${(Number(station.group_regional_detour_time_s || 0) / 60).toFixed(1)} 分`,
+        `分断OD比率（${label}）：${(Number(station.group_regional_disconnect_ratio || 0) * 100).toFixed(2)}%`,
+      );
+    }
+    return lines;
   }
 
   function formatGroupMidpointLine(station) {
@@ -3123,18 +3142,18 @@ def default_output_path(database: Path) -> Path:
 def main() -> None:
     args = parse_args()
     database = args.database.expanduser().resolve()
-    mode_label = "検証のみ" if args.check_only else "検証・HTML可視化生成"
+    check_network_visualizer_inputs(database)
+
+    mode_label = "僅驗證" if args.check_only else "驗證並產生視覺化 HTML"
     print_task_header(
-        "鉄道ネットワーク検証・可視化 (visualizers.network_db)",
-        f"{database.name} / {mode_label}",
+        "鐵路網路資料庫驗證與視覺化 (visualizers.network_db)",
+        f"{database.name}｜{mode_label}",
     )
-    if not database.is_file():
-        raise FileNotFoundError(f"找不到 SQLite: {database}")
 
     engine = create_sqlite_engine(database, readonly=True)
     try:
         with engine.connect() as connection:
-            print_section("1. データベース整合性検査")
+            print_section("1. 資料庫完整性驗證")
             checks = validate_database(connection)
             ok_checks = [r for r in checks if r.level == "OK"]
             warn_checks = [r for r in checks if r.level == "WARN"]
@@ -3150,7 +3169,7 @@ def main() -> None:
                     for detail in result.details:
                         print_dim(f"       - {detail}")
             else:
-                print_ok(f"整合性検査 {len(ok_checks)} 項目合格")
+                print_ok(f"完整性驗證共 {len(ok_checks)} 項通過")
                 for result in ok_checks[-2:]:
                     print_dim(f"  {result.message}")
                 for result in warn_checks:
@@ -3167,7 +3186,7 @@ def main() -> None:
                 raise SystemExit(1)
             if args.check_only:
                 return
-            print_section("2. HTML 可視化ファイル出力")
+            print_section("2. 輸出視覺化 HTML 檔案")
             data = load_visual_data(connection, args.line_id)
     finally:
         engine.dispose()
@@ -3176,9 +3195,9 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(render_html(data), encoding="utf-8")
     print_done(
-        f"HTML 作成完了: {output} "
-        f"({data['counts']['lines']:,} 路線 / {data['counts']['stations']:,} 駅 / "
-        f"{data['counts']['junctions']:,} 分岐 / {data['counts']['edges']:,} 接続)"
+        f"鐵路網路視覺化 HTML 輸出完成：{output} "
+        f"（{data['counts']['lines']:,} 條路線｜{data['counts']['stations']:,} 座車站｜"
+        f"{data['counts']['junctions']:,} 個分支節點｜{data['counts']['edges']:,} 條拓撲邊）"
     )
     if args.open:
         webbrowser.open(output.as_uri())

@@ -10,9 +10,10 @@ from pathlib import Path
 from sqlalchemy import Connection, insert
 from sqlalchemy.exc import SQLAlchemyError
 
-from rail_data.paths import POPULATION_DB_PATH, POPULATION_RAW_ROOT
-from shared.console import print_done, print_task_header
+from rail_data.paths import POPULATION_RAW_ROOT, RESIDENTS_DB_PATH
+from shared.console import print_done, print_error, print_task_header
 from shared.db import create_sqlite_engine, set_user_version
+from shared.preflight import check_residents_build_inputs
 
 from .mesh import fifth_mesh_bounds
 from .schema import (
@@ -32,19 +33,19 @@ from .validation import validate_database_against_raw
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="e-Stat 2020年250m人口メッシュを SQLite に整理します。"
+        description="將 e-Stat 2020 年 250 公尺居住人口網格資料建置為 SQLite 資料庫。"
     )
     parser.add_argument(
         "--input",
         type=Path,
         default=POPULATION_RAW_ROOT,
-        help="tblT001142Q*.zip を置いたディレクトリ",
+        help="存放 tblT001142Q*.zip 的原始資料目錄",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=POPULATION_DB_PATH,
-        help="出力 SQLite（成功時に既存ファイルを原子的に置換）",
+        default=RESIDENTS_DB_PATH,
+        help="輸出 SQLite 資料庫路徑（預設：residents_mesh.sqlite，成功後以原子替換更新）",
     )
     return parser.parse_args()
 
@@ -101,7 +102,8 @@ def populate(connection: Connection, raw_root: Path) -> tuple[int, int]:
 
 
 def build_database(raw_root: Path, output_path: Path) -> None:
-    print_task_header("250m 人口メッシュDB構築 (population_data.build)")
+    check_residents_build_inputs(raw_root)
+    print_task_header("250 公尺居住人口網格資料庫建置 (population_data.build)")
     input_path = raw_root.expanduser().resolve()
     output = output_path.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -122,9 +124,9 @@ def build_database(raw_root: Path, output_path: Path) -> None:
         validate_database_against_raw(temp_path, input_path)
         os.replace(temp_path, output)
         print_done(
-            f"SQLite 作成完了: {output} "
-            f"({count:,} メッシュ / 総人口 {population_sum:,} 人 / "
-            f"元ZIP {len(population_archives(input_path)):,} 件)"
+            f"居住人口網格資料庫建置完成：{output} "
+            f"（{count:,} 網格｜總居住人口 {population_sum:,} 人｜"
+            f"原始 ZIP {len(population_archives(input_path)):,} 件）"
         )
     except Exception:
         temp_path.unlink(missing_ok=True)
@@ -136,7 +138,7 @@ def main() -> int:
     try:
         build_database(args.input, args.output)
     except (OSError, ValueError, SQLAlchemyError) as exc:
-        print(f"[ERROR] {exc}")
+        print_error(str(exc))
         return 1
     return 0
 

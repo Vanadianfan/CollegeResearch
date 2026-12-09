@@ -30,7 +30,7 @@ from sqlalchemy import Connection, bindparam, func, inspect, select, update
 
 from population_data.economic_schema import EconomicMesh
 from population_data.schema import PopulationMesh
-from rail_data.paths import ECONOMIC_DB_PATH, POPULATION_DB_PATH, PROJECT_ROOT
+from rail_data.paths import ECONOMIC_DB_PATH, PROJECT_ROOT, RESIDENTS_DB_PATH
 from rail_data.schema import (
     NetworkNode,
     Station,
@@ -40,6 +40,7 @@ from rail_data.schema import (
 )
 from shared.console import print_dim, print_done, print_section, print_task_header
 from shared.db import AddColumn, RenameColumn, create_sqlite_engine
+from shared.preflight import check_population_calc_inputs
 
 DEFAULT_RAIL_DB = PROJECT_ROOT / "rail_network.sqlite"
 DEFAULT_MAX_RADIUS_M = 3000.0
@@ -135,7 +136,7 @@ def load_station_group_centroids(
     for group_id, display_name, lon, lat in rows:
         if lon is None or lat is None:
             raise RuntimeError(
-                f"station_group#{group_id} ({display_name}) の代表座標を取得できません。"
+                f"無法取得車站組 #{group_id}（{display_name}）的代表座標。"
             )
         centroids.append((int(group_id), str(display_name), float(lon), float(lat)))
     return centroids
@@ -143,7 +144,7 @@ def load_station_group_centroids(
 
 def _load_mesh_grid(
     database_path: Path,
-    model: type[PopulationMesh] | type[EconomicMesh],
+    model: type[PopulationMesh | EconomicMesh],
     value_col: object,
 ) -> tuple[dict[tuple[int, int], list[tuple[float, float, int]]], int]:
     """Load positive-value mesh centroids into a uniform degree spatial grid."""
@@ -195,7 +196,7 @@ def compute_weight(distance_m: float, decay_scale_m: float, decay_model: str) ->
         return math.exp(-0.5 * ratio * ratio)
     if decay_model == "none":
         return 1.0
-    raise ValueError(f"未対応の減衰モデルです: {decay_model!r}")
+    raise ValueError(f"不支援的距離衰減模型：{decay_model!r}")
 
 
 def calculate_group_decayed_totals(
@@ -208,11 +209,9 @@ def calculate_group_decayed_totals(
 ) -> dict[int, float]:
     """Compute distance-decayed mesh totals for every station_group."""
     if max_radius_m <= 0:
-        raise ValueError(f"max_radius_m は正の数である必要があります: {max_radius_m}")
+        raise ValueError(f"max_radius_m 必須為正數：{max_radius_m}")
     if decay_model != "none" and decay_scale_m <= 0:
-        raise ValueError(
-            f"decay_scale_m は正の数である必要があります: {decay_scale_m}"
-        )
+        raise ValueError(f"decay_scale_m 必須為正數：{decay_scale_m}")
 
     results: dict[int, float] = {}
     for group_id, _name, lon, lat in centroids:
@@ -257,7 +256,7 @@ def calculate_group_decayed_totals(
 
 def calculate_and_update_population(
     rail_db: Path | str = DEFAULT_RAIL_DB,
-    population_db: Path | str = POPULATION_DB_PATH,
+    population_db: Path | str = RESIDENTS_DB_PATH,
     economic_db: Path | str = ECONOMIC_DB_PATH,
     *,
     max_radius_m: float = DEFAULT_MAX_RADIUS_M,
@@ -268,24 +267,20 @@ def calculate_and_update_population(
     rail_path = Path(rail_db).expanduser().resolve()
     pop_path = Path(population_db).expanduser().resolve()
     econ_path = Path(economic_db).expanduser().resolve()
-    if not rail_path.is_file():
-        raise FileNotFoundError(f"鉄道DBが見つかりません: {rail_path}")
-    if not pop_path.is_file():
-        raise FileNotFoundError(f"人口メッシュDBが見つかりません: {pop_path}")
-    if not econ_path.is_file():
-        raise FileNotFoundError(f"経済センサスメッシュDBが見つかりません: {econ_path}")
+
+    check_population_calc_inputs(rail_path, pop_path, econ_path)
 
     t0 = time.time()
     print_task_header(
-        "駅グループ周辺人口（居住人口・従業者数）算出 (population_data.calculate)",
-        f"max_radius={max_radius_m:.0f}m / model={decay_model} / decay_scale={decay_scale_m:.0f}m",
+        "車站組周邊人口（居住人口與從業人數）計算 (population_data.calculate)",
+        f"最大半徑={max_radius_m:.0f}m｜衰減模型={decay_model}｜衰減基準距離={decay_scale_m:.0f}m",
     )
     residents_grid, residents_mesh_count = load_population_grid(pop_path)
-    print(f"  250m 居住人口メッシュ読込: {residents_mesh_count:,} 件 ({time.time() - t0:.2f}s)")
+    print(f"  已載入 250 公尺居住人口網格：{residents_mesh_count:,} 筆（耗時 {time.time() - t0:.2f} 秒）")
     t_econ = time.time()
     employees_grid, employees_mesh_count = load_economic_grid(econ_path)
     print(
-        f"  500m 従業者数メッシュ読込: {employees_mesh_count:,} 件 ({time.time() - t_econ:.2f}s)"
+        f"  已載入 500 公尺從業人數網格：{employees_mesh_count:,} 筆（耗時 {time.time() - t_econ:.2f} 秒）"
     )
 
     engine = create_sqlite_engine(rail_path, foreign_keys=True)
@@ -313,7 +308,7 @@ def calculate_and_update_population(
             con.commit()
 
             print_section(
-                f"駅グループ中点保存・居住人口/従業者数算出 ({len(centroids):,} 組)"
+                f"更新車站組中心座標並計算居住人口與從業人數（共 {len(centroids):,} 組）"
             )
             t1 = time.time()
             residents_by_group = calculate_group_decayed_totals(
@@ -360,7 +355,7 @@ def calculate_and_update_population(
                 .limit(5)
             ).all()
             print_dim(
-                "  居住人口 (residents) 上位5駅グループ: "
+                "  居住人口 (residents) 前 5 名車站組："
                 + " / ".join(f"{name}({val:,.0f})" for name, _gc, val in top5_res)
             )
 
@@ -374,15 +369,15 @@ def calculate_and_update_population(
                 .limit(5)
             ).all()
             print_dim(
-                "  従業者数 (employees) 上位5駅グループ: "
+                "  從業人數 (employees) 前 5 名車站組："
                 + " / ".join(f"{name}({val:,.0f})" for name, _gc, val in top5_emp)
             )
     finally:
         engine.dispose()
 
     print_done(
-        f"周辺人口（residents / employees）更新完了: {len(centroids):,} 組 "
-        f"({time.time() - t1:.2f}s / 合計 {time.time() - t0:.2f}s)"
+        f"周邊人口（residents / employees）更新完成：{len(centroids):,} 組"
+        f"（計算 {time.time() - t1:.2f} 秒｜總耗時 {time.time() - t0:.2f} 秒）"
     )
     return residents_by_group, employees_by_group
 
@@ -390,36 +385,36 @@ def calculate_and_update_population(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "2020年250m居住人口メッシュと2021年500m経済センサスメッシュから各 station_group の"
-            "距離減衰周辺人口を算出し、rail_network.sqlite の station_group.residents / "
-            "station_group.employees を更新します。"
+            "依據 2020 年 250 公尺居住人口網格與 2021 年 500 公尺經濟普查網格，"
+            "計算各車站組的距離衰減周邊人口，並更新至 rail_network.sqlite 的 "
+            "station_group.residents 與 station_group.employees。"
         )
     )
     parser.add_argument(
         "--rail-db",
         type=Path,
         default=DEFAULT_RAIL_DB,
-        help="対象鉄道ネットワーク SQLite（既定: rail_network.sqlite）",
+        help="目標鐵路網路資料庫路徑（預設：rail_network.sqlite）",
     )
     parser.add_argument(
         "--population-db",
         type=Path,
-        default=POPULATION_DB_PATH,
-        help="居住人口メッシュ SQLite（既定: population_mesh.sqlite）",
+        default=RESIDENTS_DB_PATH,
+        help="居住人口網格資料庫路徑（預設：residents_mesh.sqlite）",
     )
     parser.add_argument(
         "--economic-db",
         type=Path,
         default=ECONOMIC_DB_PATH,
-        help="経済センサスメッシュ SQLite（既定: economic_mesh.sqlite）",
+        help="經濟普查網格資料庫路徑（預設：economic_mesh.sqlite）",
     )
     parser.add_argument(
         "--max-radius",
         type=float,
         default=DEFAULT_MAX_RADIUS_M,
         help=(
-            "網格重心の最大探索半径（メートル）。"
-            f"既定: {DEFAULT_MAX_RADIUS_M:.0f}m（3km：徒歩＋自転車駅勢圏）"
+            "網格重心最大探索半徑（公尺）。"
+            f"預設：{DEFAULT_MAX_RADIUS_M:.0f}m（3 公里：步行＋自行車站勢圈）"
         ),
     )
     parser.add_argument(
@@ -427,15 +422,15 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=DEFAULT_DECAY_SCALE_M,
         help=(
-            "距離減衰の基準距離（メートル）。"
-            f"既定: {DEFAULT_DECAY_SCALE_M:.0f}m（国土交通省 鉄道駅標準徒歩圏）"
+            "距離衰減基準距離（公尺）。"
+            f"預設：{DEFAULT_DECAY_SCALE_M:.0f}m（國土交通省鐵路車站標準步行圈）"
         ),
     )
     parser.add_argument(
         "--decay-model",
         choices=["exponential", "gaussian", "none"],
         default=DEFAULT_DECAY_MODEL,
-        help="距離減衰関数（既定: exponential）",
+        help="距離衰減函數（預設：exponential）",
     )
     return parser.parse_args()
 

@@ -2,45 +2,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "N02 View",
-      "type": "process",
-      "command": "${workspaceFolder}/.venv/bin/python",
-      "args": [
-        "-m",
-        "visualizers.raw_n02"
-      ],
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "clear": true,
-        "focus": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "Ekidata View",
-      "type": "process",
-      "command": "${workspaceFolder}/.venv/bin/python",
-      "args": [
-        "-m",
-        "visualizers.raw_ekidata"
-      ],
-      "options": {
-        "cwd": "${workspaceFolder}"
-      },
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "clear": true,
-        "focus": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "Build DB",
+      "label": "★ 全流程建置與驗證 [Cmd+Shift+B]",
       "type": "process",
       "command": "/bin/zsh",
       "args": [
@@ -62,7 +24,216 @@
       "problemMatcher": []
     },
     {
-      "label": "Rail Network View",
+      "label": "原始資料：檢查並補齊下載",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "${workspaceFolder}/shared/scripts/download_raw_data.py",
+        "--ensure"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "建置：鐵路網路資料庫",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "rail_data.build.main"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "建置：居住人口網格資料庫（250公尺）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "population_data.build"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "建置：經濟普查網格資料庫（500公尺）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "population_data.build_economic"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "計算：車站組周邊人口（居住人口／從業人數）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "population_data.calculate"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "計算：區域拓撲指標（中心性＋迂迴成本）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "shared.metrics"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "計算：區域結構中心性（東京圈／近畿圈）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "centrality.calculate"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "計算：區域迂迴成本（東京圈／近畿圈）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "detour.calculate"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "驗證：程式碼檢查與單元測試 (ruff + pytest)",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/ruff check . && ${workspaceFolder}/.venv/bin/pytest -v",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "驗證：區域迂迴成本抽樣驗證（10組）",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "detour.validate"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "敏感度分析：OAT 參數敏感度分析",
+      "type": "process",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "centrality.sensitivity"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true,
+        "focus": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "視覺化：鐵路網路資料庫",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": [
@@ -83,13 +254,12 @@
       "problemMatcher": []
     },
     {
-      "label": "Population View",
+      "label": "視覺化：東京圈人口網格（居住人口／從業人數）",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": [
         "-m",
-        "visualizers.population_mesh",
-        "${workspaceFolder}/population_mesh.sqlite",
+        "visualizers.population",
         "--open"
       ],
       "options": {
@@ -104,12 +274,12 @@
       "problemMatcher": []
     },
     {
-      "label": "Calculate Centrality",
+      "label": "視覺化：原始資料 N02 鐵路",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": [
         "-m",
-        "centrality.calculate"
+        "visualizers.raw_n02"
       ],
       "options": {
         "cwd": "${workspaceFolder}"
@@ -123,12 +293,12 @@
       "problemMatcher": []
     },
     {
-      "label": "Calculate Shortest Paths & Detour",
+      "label": "視覺化：原始資料 駅データ.jp",
       "type": "process",
       "command": "${workspaceFolder}/.venv/bin/python",
       "args": [
         "-m",
-        "detour.calculate"
+        "visualizers.raw_ekidata"
       ],
       "options": {
         "cwd": "${workspaceFolder}"

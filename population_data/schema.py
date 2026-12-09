@@ -1,4 +1,4 @@
-"""Read-only downstream contract and SQLAlchemy models for population_mesh.sqlite."""
+"""Read-only downstream contract and SQLAlchemy models for residents_mesh.sqlite."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ POPULATION_SCHEMA_VERSION = 1
 
 
 class PopulationBase(DeclarativeBase):
-    """Declarative base for ``population_mesh.sqlite`` tables."""
+    """Declarative base for ``residents_mesh.sqlite`` tables."""
 
 
 class PopulationMetadata(PopulationBase):

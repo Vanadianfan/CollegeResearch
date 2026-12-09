@@ -150,7 +150,7 @@ def extract_op_line_signature(
     outer = re.sub(r"\([^)]*\)|【[^】]*】", "", norm_op_name)
     bases: list[str] = [outer] if outer else []
     for inner in re.findall(r"\(([^)]+)\)", norm_op_name):
-        if inner.endswith("線") or inner.endswith("ライン"):
+        if inner.endswith(("線", "ライン")):
             bases.append(inner)
 
     op_hints: set[str] = set()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from itertools import pairwise
 
 from .models import (
     AnchorRow,
@@ -114,7 +115,7 @@ def assign_left_running_parallel_directions(
         ]
         signed_area = sum(
             start[0] * end[1] - end[0] * start[1]
-            for start, end in zip(points, points[1:])
+            for start, end in pairwise(points)
         ) / 2
         # Closing the path from B back to A produces negative signed area when
         # the A->B path lies on the left side of travel.

@@ -18,17 +18,17 @@ MINIMUM_PYTHON = (3, 11)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=".venv を作成し、requirements.txt をインストールします。"
+        description="建立 .venv 虛擬環境並安裝 requirements.txt 依賴套件。"
     )
     parser.add_argument(
         "--recreate",
         action="store_true",
-        help="既存の .venv を削除して作り直します。",
+        help="刪除既有 .venv 並重新建立。",
     )
     parser.add_argument(
         "--skip-install",
         action="store_true",
-        help="仮想環境だけを用意し、依存パッケージのインストールを省略します。",
+        help="僅建立虛擬環境，略過安裝依賴套件。",
     )
     return parser.parse_args()
 
@@ -44,7 +44,7 @@ def ensure_supported_python() -> None:
         required = ".".join(map(str, MINIMUM_PYTHON))
         current = ".".join(map(str, sys.version_info[:3]))
         raise RuntimeError(
-            f"Python {required} 以上が必要です（現在: Python {current}）。"
+            f"需要 Python {required} 以上版本（目前為 Python {current}）。"
         )
 
 
@@ -53,8 +53,7 @@ def recreate_venv() -> None:
         return
     if Path(sys.prefix).resolve() == VENV_DIR.resolve():
         raise RuntimeError(
-            "実行中の .venv 自体は再作成できません。deactivate 後、"
-            "システムの python3 で setup.py を実行してください。"
+            "無法重建正在執行中的 .venv，請先執行 deactivate 後，再以系統 python3 執行 setup.py。"
         )
     print(f"[REMOVE] {VENV_DIR.relative_to(PROJECT_ROOT)}")
     shutil.rmtree(VENV_DIR)
@@ -63,12 +62,11 @@ def recreate_venv() -> None:
 def create_venv() -> None:
     python = venv_python()
     if python.is_file():
-        print(f"[SKIP] .venv は既に存在します: {python}", flush=True)
+        print(f"[SKIP] .venv 已存在：{python}", flush=True)
         return
     if VENV_DIR.exists():
         raise RuntimeError(
-            ".venv は存在しますが Python 実行ファイルがありません。"
-            "--recreate を指定してください。"
+            ".venv 目錄已存在但缺少 Python 執行檔，請加上 --recreate 重新建立。"
         )
     print(f"[CREATE] {VENV_DIR.relative_to(PROJECT_ROOT)}", flush=True)
     venv.EnvBuilder(with_pip=True).create(VENV_DIR)
@@ -81,7 +79,7 @@ def run(command: list[str]) -> None:
 
 def install_dependencies() -> None:
     if not REQUIREMENTS_FILE.is_file():
-        raise RuntimeError(f"依存関係ファイルがありません: {REQUIREMENTS_FILE}")
+        raise RuntimeError(f"找不到依賴套件清單檔案：{REQUIREMENTS_FILE}")
     python = str(venv_python())
     run([python, "-m", "pip", "install", "--requirement", str(REQUIREMENTS_FILE)])
     run([python, "-m", "pip", "check"])
@@ -100,7 +98,7 @@ def main() -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
-    print(f"[OK] Python: {venv_python()}")
+    print(f"[OK] Python：{venv_python()}")
     return 0
 
 

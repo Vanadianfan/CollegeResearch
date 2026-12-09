@@ -1,4 +1,4 @@
-"""shared/console.py - 統一されたカラー付き CLI 出力ヘルパー"""
+"""shared/console.py - 統一的彩色終端機輸出輔助工具"""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ def _ansi(code: str, text: str) -> str:
 
 
 def print_task_header(title: str, subtitle: str | None = None) -> None:
-    """独立コマンドの先頭に表示する視認性の高いセクションヘッダ（太字シアン）。"""
+    """獨立指令開頭的高辨識度標題列（粗體青色）。"""
     bar = f"━━━ {title} ━━━"
     print(_ansi("1;36", bar), flush=True)
     if subtitle:
@@ -29,12 +29,12 @@ def print_task_header(title: str, subtitle: str | None = None) -> None:
 
 
 def print_section(title: str) -> None:
-    """コマンド内部の大区分（地域・シナリオ・検証段階など）用ヘッダ（太字イエロー）。"""
+    """指令內部主要區段（區域、情境、驗證階段等）標題（粗體黃色）。"""
     print(_ansi("1;33", f"▶ {title}"), flush=True)
 
 
 def print_report_header(title: str) -> None:
-    """評価サマリー・相関表などのレポート用ヘッダ（太字マゼンタ）。"""
+    """摘要報告與統計表格用標題（粗體洋紅）。"""
     print(_ansi("1;35", f"◆ {title}"), flush=True)
 
 
@@ -60,12 +60,12 @@ def print_done(message: str) -> None:
 
 
 def render_progress(done: int, total: int, elapsed: float) -> None:
-    """TTYでは同一行を上書き更新し、ログの冗長な進捗スパムを防止する。"""
+    """在 TTY 上以同一行覆寫更新進度，避免終端機輸出洗版。"""
     if total <= 0:
         return
     pct = (done / total) * 100.0
     eta = (elapsed / done) * (total - done) if done > 0 else 0.0
-    line = f"  進捗: {pct:5.1f}% ({done:,}/{total:,}) | 経過 {elapsed:.1f}s / 残り約 {eta:.1f}s"
+    line = f"  進度：{pct:5.1f}% ({done:,}/{total:,}) | 已耗時 {elapsed:.1f} 秒 / 預估剩餘 {eta:.1f} 秒"
     if sys.stdout.isatty():
         print(f"\r{_ansi('2', line)}\033[K", end="", flush=True)
     else:
@@ -73,6 +73,6 @@ def render_progress(done: int, total: int, elapsed: float) -> None:
 
 
 def clear_progress() -> None:
-    """TTY上の上書き進捗行を消去する。"""
+    """清除 TTY 上目前覆寫的進度列。"""
     if sys.stdout.isatty():
         print("\r\033[K", end="", flush=True)

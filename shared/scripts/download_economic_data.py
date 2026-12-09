@@ -257,14 +257,14 @@ def download_economic_data(
     list_only: bool = False,
 ) -> int:
     if workers < 1 or workers > 16:
-        raise ValueError("--workers は 1..16 で指定してください。")
+        raise ValueError("--workers 必須介於 1 到 16 之間。")
     targets = (
         [target_for_code(code) for code in sorted(set(mesh_codes))]
         if mesh_codes
         else discover_targets()
     )
-    print(f"対象: {len(targets)} 個の一次メッシュ / statsId={STATS_ID}")
-    print(f"保存先: {output.expanduser().resolve()}")
+    print(f"下載對象：{len(targets)} 個一次網格｜statsId={STATS_ID}")
+    print(f"儲存路徑：{output.expanduser().resolve()}")
     if list_only:
         for target in targets:
             print(f"  M{target.primary_mesh_code}  {target.url}")
@@ -289,7 +289,7 @@ def download_economic_data(
             total_bytes += size
             print(f"[{status}] M{code}  {format_bytes(size)}")
     write_manifest(output, targets)
-    print(f"完了: {len(targets)} ZIP / {format_bytes(total_bytes)}")
+    print(f"下載完成：{len(targets)} 個 ZIP 檔｜{format_bytes(total_bytes)}")
     return 0
 
 

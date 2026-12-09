@@ -29,12 +29,12 @@ def economic_archives(raw_root: Path) -> list[Path]:
     root = raw_root.expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(
-            f"経済センサスメッシュの保存先が見つかりません: {root}\n"
-            "shared/scripts/download_economic_data.py を先に実行してください。"
+            f"找不到經濟普查網格原始資料目錄：{root}\n"
+            "請先執行 python -m shared.scripts.download_economic_data。"
         )
     archives = sorted(path for path in root.glob(f"{EXPECTED_PREFIX}*.zip"))
     if not archives:
-        raise FileNotFoundError(f"{root} に {EXPECTED_PREFIX}*.zip がありません。")
+        raise FileNotFoundError(f"{root} 中找不到任何 {EXPECTED_PREFIX}*.zip 檔案。")
     return archives
 
 

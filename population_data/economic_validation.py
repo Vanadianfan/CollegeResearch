@@ -23,7 +23,7 @@ def validate_economic_database_against_raw(database: Path, raw_root: Path) -> No
     raw_codes: set[str] = set()
     for row in iter_economic_rows(raw_root):
         if row.mesh_code in raw_codes:
-            raise RuntimeError(f"生データで KEY_CODE が重複しています: {row.mesh_code}")
+            raise RuntimeError(f"原始資料出現重複的 KEY_CODE：{row.mesh_code}")
         raw_codes.add(row.mesh_code)
         raw_count += 1
         raw_sum += row.employees
@@ -37,7 +37,7 @@ def validate_economic_database_against_raw(database: Path, raw_root: Path) -> No
         ).one()
         if (db_count, db_sum) != (raw_count, raw_sum):
             raise RuntimeError(
-                "従業者件数または合計が生データと一致しません: "
+                "從業人數筆數或總計與原始資料不一致："
                 f"raw=({raw_count}, {raw_sum}), db=({db_count}, {db_sum})"
             )
         db_codes = set(connection.scalars(select(EconomicMesh.mesh_code)).all())
@@ -45,7 +45,7 @@ def validate_economic_database_against_raw(database: Path, raw_root: Path) -> No
             missing = sorted(raw_codes - db_codes)[:5]
             extra = sorted(db_codes - raw_codes)[:5]
             raise RuntimeError(
-                f"KEY_CODE 集合が一致しません: missing={missing}, extra={extra}"
+                f"KEY_CODE 集合不一致：missing={missing}, extra={extra}"
             )
         for row in connection.execute(
             select(
@@ -59,7 +59,7 @@ def validate_economic_database_against_raw(database: Path, raw_root: Path) -> No
         ):
             mesh_code = row[0]
             if row[1] != mesh_code[:4]:
-                raise RuntimeError(f"一次メッシュコード不一致: {mesh_code}")
+                raise RuntimeError(f"一次網格代碼不一致：{mesh_code}")
             expected = fourth_mesh_bounds(mesh_code)
             actual = row[2:]
             wanted = (
@@ -72,17 +72,17 @@ def validate_economic_database_against_raw(database: Path, raw_root: Path) -> No
                 not math.isclose(value, target, abs_tol=1e-12)
                 for value, target in zip(actual, wanted)
             ):
-                raise RuntimeError(f"メッシュ境界が不正です: {mesh_code}")
+                raise RuntimeError(f"網格邊界異常：{mesh_code}")
 
     print_ok(
-        f"2021年500m経済センサスメッシュ 逆引き検証: "
-        f"{raw_count:,} メッシュ / 総従業者数 {raw_sum:,} 人"
+        f"2021 年 500 公尺經濟普查網格反向驗證通過："
+        f"{raw_count:,} 網格｜總從業人數 {raw_sum:,} 人"
     )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="economic_mesh.sqlite を e-Stat ZIP から逆引き検証します。"
+        description="從原始 e-Stat ZIP 反向驗證 economic_mesh.sqlite。"
     )
     parser.add_argument("database", nargs="?", type=Path, default=ECONOMIC_DB_PATH)
     parser.add_argument("--input", type=Path, default=ECONOMIC_RAW_ROOT)
@@ -92,7 +92,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     print_task_header(
-        "経済センサスメッシュ 逆引き検証 (population_data.economic_validation)"
+        "經濟普查網格反向驗證 (population_data.economic_validation)"
     )
     try:
         validate_economic_database_against_raw(args.database, args.input)

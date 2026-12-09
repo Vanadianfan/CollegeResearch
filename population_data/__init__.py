@@ -19,11 +19,11 @@ from .schema import (
 
 __all__ = [
     "ECONOMIC_SCHEMA_VERSION",
+    "POPULATION_SCHEMA_VERSION",
     "EconomicBase",
     "EconomicMesh",
     "EconomicMeshRecord",
     "EconomicMetadata",
-    "POPULATION_SCHEMA_VERSION",
     "PopulationBase",
     "PopulationMesh",
     "PopulationMeshRecord",

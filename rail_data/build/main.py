@@ -33,6 +33,7 @@ from shared.console import (
     print_warn,
 )
 from shared.db import create_sqlite_engine
+from shared.preflight import check_rail_build_inputs
 
 from .builder import build_database_model
 from .corrections import load_corrections
@@ -60,30 +61,30 @@ DEFAULT_CORRECTIONS = Path(__file__).with_name("correction.txt")
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "N02-24 GML と S12-25 の2024年乗降客数を "
-            "路線別の鉄道トポロジ SQLite に変換します。"
+            "將 N02-24 鐵路資料與 S12-25 2024 年進出站人次資料轉換為"
+            "保留拓撲結構的鐵路網路 SQLite 資料庫。"
         )
     )
     parser.add_argument(
         "--input",
         type=Path,
-        help="N02-24 XML、ZIP、または N02-24_GML ディレクトリ",
+        help="N02-24 XML、ZIP 或 N02-24_GML 資料夾路徑",
     )
     parser.add_argument(
         "--output",
         type=Path,
         default=PROJECT_ROOT / "rail_network.sqlite",
-        help="出力 SQLite パス（既定: rail_network.sqlite）",
+        help="輸出 SQLite 資料庫路徑（預設：rail_network.sqlite）",
     )
     parser.add_argument(
         "--s12-input",
         type=Path,
-        help="S12-25 XML、ZIP、または S12-25_GML ディレクトリ",
+        help="S12-25 XML、ZIP 或 S12-25_GML 資料夾路徑",
     )
     parser.add_argument(
         "--line-name",
         action="append",
-        help="完全一致する路線名のみ処理。複数回指定可。",
+        help="僅處理名稱完全相符的路線，可重複指定。",
     )
     parser.add_argument(
         "--overwrite",
@@ -94,18 +95,18 @@ def parse_args() -> argparse.Namespace:
         "--point-tolerance",
         type=float,
         default=DEFAULT_POINT_ON_SEGMENT_TOLERANCE,
-        help="端点が線分内部にあるか判定する経緯度許容差",
+        help="判斷端點是否落於線段內部的經緯度容許誤差",
     )
     parser.add_argument(
         "--corrections",
         type=Path,
         default=DEFAULT_CORRECTIONS,
-        help="原始トポロジ処理後に適用する修正ファイル（既定: build/correction.txt）",
+        help="原始拓撲處理後套用的手動修正檔案（預設：rail_data/build/correction.txt）",
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="手動補正や警告の詳細メタデータを全件表示する",
+        help="顯示手動修正與建置警告之完整明細",
     )
     return parser.parse_args()
 
@@ -127,76 +128,80 @@ def print_summary(
             connection.scalar(select(func.count()).select_from(model)) or 0
         )
 
-    print_done(f"SQLite 作成完了: {output_path}")
+    print_done(f"鐵路網路資料庫建置完成：{output_path}")
     print(
-        f"  物理層: 路線 {_cnt(RailLine):,} / 駅グループ {_cnt(StationGroup):,} / "
-        f"駅 {_cnt(Station):,} (アンカー {_cnt(StationAnchor):,}) / "
-        f"ノード {_cnt(NetworkNode):,} / 線分 {_cnt(AtomicSegment):,}"
+        f"  物理層：鐵道路線 {_cnt(RailLine):,}｜車站組 {_cnt(StationGroup):,}｜"
+        f"車站 {_cnt(Station):,}（車站錨點 {_cnt(StationAnchor):,}）｜"
+        f"節點 {_cnt(NetworkNode):,}｜原子線段 {_cnt(AtomicSegment):,}"
     )
     print(
-        f"  接続層: graph_edge {_cnt(GraphEdge):,} / station_connection {_cnt(StationConnection):,} / "
-        f"左側通行一方向区間 {len(parallel_direction_assignments):,} (スキップ {len(parallel_direction_skips):,})"
+        f"  拓撲連接層：graph_edge {_cnt(GraphEdge):,}｜station_connection {_cnt(StationConnection):,}｜"
+        f"左側通行單向區間 {len(parallel_direction_assignments):,}（略過 {len(parallel_direction_skips):,}）"
     )
     print(
-        f"  運行系統層: operational_line {_cnt(OperationalLine):,} / "
-        f"停車駅 {_cnt(OperationalLineStop):,} / 接続 {_cnt(OperationalEdge):,}"
+        f"  運行系統層：運行系統 {_cnt(OperationalLine):,}｜"
+        f"停靠站 {_cnt(OperationalLineStop):,}｜運行邊 {_cnt(OperationalEdge):,}"
     )
     print(
-        "  2024年乗降客数 (S12-25): "
-        f"利用可能 {passenger_summary.available_group_count:,} / {passenger_summary.selected_group_count:,} 組 "
-        f"(欠測: 未公開/データなし={passenger_summary.incomplete_group_count:,}, "
-        f"主記録なし={passenger_summary.missing_primary_group_count:,}, "
-        f"駅なし={passenger_summary.no_station_group_count:,})"
+        "  2024 年進出站人次 (S12-25)："
+        f"可用 {passenger_summary.available_group_count:,} / {passenger_summary.selected_group_count:,} 組"
+        f"（缺值：未公開或無資料={passenger_summary.incomplete_group_count:,}、"
+        f"無主紀錄={passenger_summary.missing_primary_group_count:,}、"
+        f"該年度無車站={passenger_summary.no_station_group_count:,}）"
     )
     um_cnt = sum(1 for c in applied_corrections if not isinstance(c, AppliedSplitMergeCorrection))
     sm_cnt = len(applied_corrections) - um_cnt
-    skip_suffix = f" / スキップ {len(skipped_corrections):,} 件" if skipped_corrections else ""
-    print(f"  手動補正: {len(applied_corrections):,} 件適用 (UM={um_cnt}, SM={sm_cnt}){skip_suffix}")
+    skip_suffix = f"｜略過 {len(skipped_corrections):,} 筆" if skipped_corrections else ""
+    print(f"  手動修正：已套用 {len(applied_corrections):,} 筆（UM={um_cnt}, SM={sm_cnt}）{skip_suffix}")
 
     if verbose:
         for correction in applied_corrections:
             if isinstance(correction, AppliedSplitMergeCorrection):
                 source_pairs = " ".join(f"{a}+{b}" for a, b in correction.source_edge_pairs)
-                print_dim(f"    line {correction.line_no}: SM node={correction.junction_node_id} pairs={source_pairs}")
+                print_dim(f"    第 {correction.line_no} 行：SM node={correction.junction_node_id} pairs={source_pairs}")
             else:
                 source_path = " ".join(
                     f"{edge_id}{'+' if forward else '-'}" for edge_id, forward in correction.source_edge_refs
                 )
-                print_dim(f"    line {correction.line_no}: UM node={correction.junction_node_id} path={source_path}")
+                print_dim(f"    第 {correction.line_no} 行：UM node={correction.junction_node_id} path={source_path}")
 
     if issues:
-        code_summary = ", ".join(
+        code_summary = "、".join(
             f"{code}={count}" for code, count in Counter(issue.issue_code for issue in issues).most_common()
         )
-        print_warn(f"構築時警告 {len(issues):,} 件（SQLite非保存）: {code_summary}")
+        print_warn(f"建置警告共 {len(issues):,} 筆（不寫入 SQLite）：{code_summary}")
         if verbose:
             for index, issue in enumerate(issues, start=1):
                 details = ", ".join(f"{k}={v}" for k, v in (issue.details or {}).items())
                 print_dim(f"    [{index}] {issue.issue_code}: {issue.message} ({details})")
         else:
-            print_dim("    詳細を確認するには --verbose を付けて実行してください。")
+            print_dim("    若要檢視詳細內容，請加上 --verbose 參數執行。")
 
 
 def main() -> None:
     args = parse_args()
-    print_task_header("鉄道ネットワークDB構築 (rail_data.build.main)")
+    # 靜默前置資料檢查哨（僅當未指定自訂輸入路徑時檢查預設完整原始資料）
+    if args.input is None and args.s12_input is None:
+        check_rail_build_inputs(correction_file=args.corrections)
+
+    print_task_header("鐵路網路資料庫建置 (rail_data.build.main)")
     input_path = locate_input(args.input)
     s12_input_path = locate_s12_input(args.s12_input)
     corrections = load_corrections(args.corrections)
     output_path = args.output.expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if output_path.exists():
-        print_dim(f"既存 SQLite を置き換えます: {output_path}")
+        print_dim(f"將以原子替換方式更新既有資料庫：{output_path}")
 
-    print_section("1. 原料データ解析 (N02-24 / S12-25)")
+    print_section("1. 解析原始資料 (N02-24 / S12-25)")
     curves, sections, stations = parse_n02(input_path)
     print(
-        f"  N02-24: {len(curves):,} curves / {len(sections):,} sections / "
-        f"{len(stations):,} stations (補正 {len(corrections):,} 件)"
+        f"  N02-24：{len(curves):,} 條曲線｜{len(sections):,} 條路線區段｜"
+        f"{len(stations):,} 筆車站（手動修正 {len(corrections):,} 筆）"
     )
     s12_curves, s12_stations = parse_s12_2024(s12_input_path)
-    print(f"  S12-25: {len(s12_stations):,} passenger features (2024)")
-    print_section("2. トポロジ構築・乗降客数統合・検証")
+    print(f"  S12-25：{len(s12_stations):,} 筆 2024 年進出站人次紀錄")
+    print_section("2. 拓撲建置、進出站人次整合與驗證")
     selected_line_names = None if not args.line_name else set(args.line_name)
     model = build_database_model(
         curves,

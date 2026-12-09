@@ -39,10 +39,13 @@ class StationGroupRecord:
     midpoint_lat: float | None = None
     residents: float | None = None
     employees: float | None = None
-    betweenness_centrality: float = 0.0
-    harmonic_centrality: float = 0.0
     regional_betweenness_centrality: float | None = None
     regional_harmonic_centrality: float | None = None
+    regional_efficiency_loss: float | None = None
+    regional_detour_time_s: float | None = None
+    regional_detour_ratio: float | None = None
+    regional_cutoff_loss_ratio: float | None = None
+    regional_disconnect_ratio: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

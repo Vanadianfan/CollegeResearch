@@ -9,7 +9,6 @@ from sqlalchemy import (
     Index,
     UniqueConstraint,
     func,
-    literal,
     select,
 )
 from sqlalchemy.dialects.sqlite import INTEGER, REAL, TEXT
@@ -67,18 +66,13 @@ class StationGroup(RailBase):
     midpoint_lat: Mapped[float | None] = mapped_column(REAL)
     residents: Mapped[float | None] = mapped_column(REAL)
     employees: Mapped[float | None] = mapped_column(REAL)
-    betweenness_centrality: Mapped[float | None] = mapped_column(
-        REAL,
-        default=0.0,
-        server_default=literal(0.0, literal_execute=True),
-    )
-    harmonic_centrality: Mapped[float | None] = mapped_column(
-        REAL,
-        default=0.0,
-        server_default=literal(0.0, literal_execute=True),
-    )
     regional_betweenness_centrality: Mapped[float | None] = mapped_column(REAL)
     regional_harmonic_centrality: Mapped[float | None] = mapped_column(REAL)
+    regional_efficiency_loss: Mapped[float | None] = mapped_column(REAL)
+    regional_detour_time_s: Mapped[float | None] = mapped_column(REAL)
+    regional_detour_ratio: Mapped[float | None] = mapped_column(REAL)
+    regional_cutoff_loss_ratio: Mapped[float | None] = mapped_column(REAL)
+    regional_disconnect_ratio: Mapped[float | None] = mapped_column(REAL)
 
     __table_args__ = (
         CheckConstraint(passengers.is_(None) | (passengers >= 0)),

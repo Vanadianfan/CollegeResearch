@@ -50,35 +50,37 @@ def _download_to_temp(dataset: ZipDataset) -> Path:
     )
 
     try:
-        with os.fdopen(file_handle, "wb") as output:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                content_type = response.headers.get_content_type()
-                if content_type not in {
-                    "application/zip",
-                    "application/octet-stream",
-                }:
-                    raise RuntimeError(
-                        f"ZIP ではない応答です: Content-Type={content_type}"
-                    )
+        with (
+            os.fdopen(file_handle, "wb") as output,
+            urllib.request.urlopen(request, timeout=60) as response,
+        ):
+            content_type = response.headers.get_content_type()
+            if content_type not in {
+                "application/zip",
+                "application/octet-stream",
+            }:
+                raise RuntimeError(
+                    f"回應內容並非 ZIP 檔案：Content-Type={content_type}"
+                )
 
-                downloaded = 0
-                while chunk := response.read(CHUNK_SIZE):
-                    output.write(chunk)
-                    digest.update(chunk)
-                    downloaded += len(chunk)
-                    print(
-                        f"\r  受信: {format_bytes(downloaded)}",
-                        end="",
-                        flush=True,
-                    )
+            downloaded = 0
+            while chunk := response.read(CHUNK_SIZE):
+                output.write(chunk)
+                digest.update(chunk)
+                downloaded += len(chunk)
+                print(
+                    f"\r  已接收：{format_bytes(downloaded)}",
+                    end="",
+                    flush=True,
+                )
         print()
         if downloaded == 0:
-            raise RuntimeError("空のファイルが返されました。")
+            raise RuntimeError("下載回傳了空檔案。")
         if not zipfile.is_zipfile(temp_path):
-            raise RuntimeError("応答内容は有効な ZIP ファイルではありません。")
+            raise RuntimeError("回應內容並非有效的 ZIP 檔案。")
         if dataset.sha256 and digest.hexdigest().lower() != dataset.sha256.lower():
             raise RuntimeError(
-                "SHA-256 が一致しません: "
+                "SHA-256 雜湊值不符："
                 f"expected={dataset.sha256}, actual={digest.hexdigest()}"
             )
         return temp_path
@@ -136,7 +138,7 @@ def download_zip_dataset(dataset: ZipDataset, *, force: bool) -> None:
 
     relative = dataset.destination.relative_to(PROJECT_ROOT)
     if dataset.destination.exists() and not force:
-        print(f"[SKIP] {dataset.name}: {relative} は既に存在します。")
+        print(f"[SKIP] {dataset.name}：{relative} 已存在。")
         return
 
     print(f"[GET]  {dataset.name}")

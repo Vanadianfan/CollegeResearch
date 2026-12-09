@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections import Counter, defaultdict, deque
+from itertools import pairwise
 
 from .corrections import apply_corrections
 from .directions import assign_left_running_parallel_directions
@@ -208,7 +209,7 @@ def build_database_model(
     for section in selected_sections:
         line_id = line_id_by_key[section.route_key]
         for part_no, points in enumerate(curves.get(section.curve_id, [])):
-            for start, end in zip(points, points[1:]):
+            for start, end in pairwise(points):
                 if coord_key(start) == coord_key(end):
                     issues.append(
                         ImportIssue(
@@ -315,7 +316,7 @@ def build_database_model(
             if current is None or split_priority(method) > split_priority(current[1]):
                 split_map[rounded_t] = (point, method)
         ordered = sorted((t, point, method) for t, (point, method) in split_map.items())
-        for (_, start, start_method), (_, end, end_method) in zip(ordered, ordered[1:]):
+        for (_, start, start_method), (_, end, end_method) in pairwise(ordered):
             start_node = get_node(raw.line_id, start, start_method)
             end_node = get_node(raw.line_id, end, end_method)
             if start_node == end_node:

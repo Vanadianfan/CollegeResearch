@@ -14,7 +14,9 @@ defined in `rail_data/paths.py`.
 Initialize a fresh checkout with `python3 setup.py`; it creates `.venv`,
 installs `requirements.txt`, and downloads the public raw datasets.
 The separate `population_data` package downloads and converts the 2020 census
-JGD2011 250 m population mesh (`T001142`) into `population_mesh.sqlite`.
+JGD2011 250 m population mesh (`T001142`) into `residents_mesh.sqlite` and the
+2021 economic census 500 m mesh (`T001162`) into `economic_mesh.sqlite`.
+Unit tests live under `tests/` and are configured via `pyproject.toml`.
 
 ## Data semantics that must be preserved
 
@@ -80,14 +82,31 @@ JGD2011 250 m population mesh (`T001142`) into `population_mesh.sqlite`.
 - Population workflow:
 
   ```bash
-  .venv/bin/python scripts/download_population_data.py
+  .venv/bin/python shared/scripts/download_population_data.py
+  .venv/bin/python shared/scripts/download_economic_data.py
   .venv/bin/python -m population_data.build
-  .venv/bin/python -m visualizers.population_mesh --strict --check-only
+  .venv/bin/python -m population_data.build_economic
+  .venv/bin/python -m visualizers.population --strict --check-only
   ```
 
-  `population_data.build` atomically replaces `population_mesh.sqlite` only
-  after independently comparing every mesh code, row count, population sum,
+  `population_data.build` atomically replaces `residents_mesh.sqlite` (and
+  `population_data.build_economic` replaces `economic_mesh.sqlite`) only
+  after independently comparing every mesh code, row count, total sum,
   and reconstructed mesh boundary against the downloaded ZIPs.
+
+- **Code quality and unit test gate (mandatory)**:
+  Every code change must pass both `ruff` and the `pytest` unit test suite
+  (`tests/`) with zero errors before finishing:
+
+  ```bash
+  .venv/bin/ruff check .
+  .venv/bin/pytest
+  ```
+
+  Keep unit tests under `tests/` fast, self-contained (in-memory or `tmp_path`),
+  and covering each data-processing stage (`rail_data`, `population_data`,
+  `shared`, `centrality`, `detour`, `visualizers`). Add or update unit tests
+  whenever data-processing behavior changes.
 
 - Preserve unrelated user files and changes. Treat the four known unmatched
   stations (敦賀, 放出, 鴫野, and 箕面船場阪大前) as warnings unless their source

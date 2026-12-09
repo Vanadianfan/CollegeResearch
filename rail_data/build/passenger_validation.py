@@ -32,12 +32,12 @@ NULL_REASON_NO_STATION = "no_station"
 NULL_REASON_NO_SOURCE_RECORD = "no_source_record"
 
 NULL_REASON_LABELS = {
-    NULL_REASON_DATA_UNAVAILABLE: "dataEorN2024=2（データなし）",
-    NULL_REASON_NONPUBLIC: "dataEorN2024=3（非公開）",
-    NULL_REASON_MIXED_INCOMPLETE: "データなし・非公開が混在",
-    NULL_REASON_PRIMARY_NOT_FOUND: "duplicate2024=2 のみ（同組に主記録なし）",
-    NULL_REASON_NO_STATION: "duplicate2024=3（当該年度は駅なし）",
-    NULL_REASON_NO_SOURCE_RECORD: "対応する S12 記録なし",
+    NULL_REASON_DATA_UNAVAILABLE: "dataEorN2024=2（無資料）",
+    NULL_REASON_NONPUBLIC: "dataEorN2024=3（未公開）",
+    NULL_REASON_MIXED_INCOMPLETE: "無資料與未公開混雜",
+    NULL_REASON_PRIMARY_NOT_FOUND: "僅 duplicate2024=2（同車站組無主紀錄）",
+    NULL_REASON_NO_STATION: "duplicate2024=3（該年度無車站）",
+    NULL_REASON_NO_SOURCE_RECORD: "查無對應 S12 紀錄",
 }
 
 
@@ -314,9 +314,9 @@ def print_validation_summary(
     show_null_details: bool = False,
 ) -> None:
     print_ok(
-        "station_group.passengers 逆引き検証: "
-        f"{summary.database_group_count:,} 組 "
-        f"(数値 {summary.numeric_group_count:,} / NULL {summary.null_group_count:,})"
+        "車站組進出站人次 (station_group.passengers) 反向驗證通過："
+        f"{summary.database_group_count:,} 組"
+        f"（有效數值 {summary.numeric_group_count:,}｜NULL {summary.null_group_count:,}）"
     )
     non_zero_reasons = [
         f"{label}={summary.null_reason_counts.get(reason, 0):,}"
@@ -324,7 +324,7 @@ def print_validation_summary(
         if summary.null_reason_counts.get(reason, 0) > 0
     ]
     if non_zero_reasons:
-        print_dim("  NULL 内訳: " + " / ".join(non_zero_reasons))
+        print_dim("  NULL 明細：" + "｜".join(non_zero_reasons))
     if show_null_details:
         for check in summary.null_checks:
             sources = ",".join(check.primary_source_ids) or "-"
@@ -341,8 +341,8 @@ def print_validation_summary(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "SQLite の station_group.passengers を N02-24 と S12-25 から "
-            "独立に逆引き検証します。"
+            "依據原始 N02-24 與 S12-25 資料，獨立反向驗證 SQLite 中的 "
+            "station_group.passengers。"
         )
     )
     parser.add_argument(
@@ -350,29 +350,29 @@ def parse_args() -> argparse.Namespace:
         nargs="?",
         type=Path,
         default=PROJECT_ROOT / "rail_network.sqlite",
-        help="検証対象 SQLite（既定: rail_network.sqlite）",
+        help="待驗證之鐵路網路資料庫路徑（預設：rail_network.sqlite）",
     )
     parser.add_argument(
         "--input",
         type=Path,
-        help="N02-24 XML、ZIP、または N02-24_GML ディレクトリ",
+        help="N02-24 XML、ZIP 或 N02-24_GML 資料夾路徑",
     )
     parser.add_argument(
         "--s12-input",
         type=Path,
-        help="S12-25 XML、ZIP、または S12-25_GML ディレクトリ",
+        help="S12-25 XML、ZIP 或 S12-25_GML 資料夾路徑",
     )
     parser.add_argument(
         "--show-null-details",
         action="store_true",
-        help="NULL の全 station_group と根拠を表示します。",
+        help="列出所有 NULL 車站組與判斷依據。",
     )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    print_task_header("乗降客数 独立逆引き検証 (rail_data.build.passenger_validation)")
+    print_task_header("進出站人次獨立反向驗證 (rail_data.build.passenger_validation)")
     n02_input = locate_input(args.input)
     s12_input = locate_s12_input(args.s12_input)
     n02_curves, _, n02_stations = parse_n02(n02_input)

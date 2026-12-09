@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
 from rail_data.paths import N02_DATASET_ID, N02_UTF8_ROOT
+from shared.preflight import check_raw_n02_inputs
 
 # DejaVu Sans 不含完整 CJK 字形，改用 macOS 內建繁中字型。
 CJK_FONT = font_manager.FontProperties(fname="/System/Library/Fonts/STHeiti Medium.ttc")
@@ -40,6 +41,7 @@ def zoom_at_cursor(event):
 
 
 def main():
+    check_raw_n02_inputs(N02_UTF8_ROOT)
     railways = gpd.read_file(
         N02_UTF8_ROOT / f"{N02_DATASET_ID}_RailroadSection.geojson"
     )

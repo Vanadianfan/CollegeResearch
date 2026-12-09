@@ -40,9 +40,10 @@ from shared.console import (
 )
 from shared.db import create_sqlite_engine
 from shared.params import DEFAULT_TIME_CUTOFF_S, NetworkParams
-from shared.pathfinding import RailwayGraph
+from shared.preflight import check_centrality_calc_inputs
+from shared.topology import TopologyGraph
 
-from .calculate import compute_group_centralities, load_stop_to_group
+from .calculate import compute_group_centralities
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RAIL_DB = PROJECT_ROOT / "rail_network.sqlite"
@@ -123,14 +124,14 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
     產生 OAT 單變量攝動之 7 組測試劇本。
     """
     cutoff_desc = (
-        f"時間制限{int(time_cutoff_s // 60)}分"
+        f"時間上限 {int(time_cutoff_s // 60)} 分鐘"
         if time_cutoff_s is not None
-        else "時間制限なし"
+        else "無時間上限"
     )
     return [
         NetworkParams(
             name="baseline",
-            description=f"基準モデル (600m / 180s / 30s / {cutoff_desc})",
+            description=f"基準模型 (600m / 180s / 30s / {cutoff_desc})",
             max_transfer_distance_m=600.0,
             fixed_transfer_penalty_s=180.0,
             train_stop_penalty_s=30.0,
@@ -138,7 +139,7 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
         ),
         NetworkParams(
             name="trans_300m",
-            description=f"保守的乗換距離 (300m / 180s / 30s / {cutoff_desc})",
+            description=f"保守轉乘距離 (300m / 180s / 30s / {cutoff_desc})",
             max_transfer_distance_m=300.0,
             fixed_transfer_penalty_s=180.0,
             train_stop_penalty_s=30.0,
@@ -146,7 +147,7 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
         ),
         NetworkParams(
             name="trans_800m",
-            description=f"緩和的乗換距離 (800m / 180s / 30s / {cutoff_desc})",
+            description=f"放寬轉乘距離 (800m / 180s / 30s / {cutoff_desc})",
             max_transfer_distance_m=800.0,
             fixed_transfer_penalty_s=180.0,
             train_stop_penalty_s=30.0,
@@ -154,7 +155,7 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
         ),
         NetworkParams(
             name="penalty_90s",
-            description=f"短縮乗換ペナルティ (600m / 90s / 30s / {cutoff_desc})",
+            description=f"縮短轉乘懲罰 (600m / 90s / 30s / {cutoff_desc})",
             max_transfer_distance_m=600.0,
             fixed_transfer_penalty_s=90.0,
             train_stop_penalty_s=30.0,
@@ -162,7 +163,7 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
         ),
         NetworkParams(
             name="penalty_300s",
-            description=f"延長乗換ペナルティ (600m / 300s / 30s / {cutoff_desc})",
+            description=f"延長轉乘懲罰 (600m / 300s / 30s / {cutoff_desc})",
             max_transfer_distance_m=600.0,
             fixed_transfer_penalty_s=300.0,
             train_stop_penalty_s=30.0,
@@ -170,7 +171,7 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
         ),
         NetworkParams(
             name="stop_15s",
-            description=f"短縮停車ペナルティ (600m / 180s / 15s / {cutoff_desc})",
+            description=f"縮短停站懲罰 (600m / 180s / 15s / {cutoff_desc})",
             max_transfer_distance_m=600.0,
             fixed_transfer_penalty_s=180.0,
             train_stop_penalty_s=15.0,
@@ -178,7 +179,7 @@ def build_scenarios(time_cutoff_s: float | None) -> list[NetworkParams]:
         ),
         NetworkParams(
             name="stop_60s",
-            description=f"延長停車ペナルティ (600m / 180s / 60s / {cutoff_desc})",
+            description=f"延長停站懲罰 (600m / 180s / 60s / {cutoff_desc})",
             max_transfer_distance_m=600.0,
             fixed_transfer_penalty_s=180.0,
             train_stop_penalty_s=60.0,
@@ -307,29 +308,33 @@ def run_scenario(
         .limit(1)
     )
     if existing and not force:
-        print_dim(f"  [{scenario.name}] 既存結果をスキップ（--force で再計算）")
+        print_dim(f"  [{scenario.name}] 略過既有結果（加上 --force 可強制重算）")
         return
 
     cutoff_str = (
         f"{scenario.time_cutoff_s:.0f}s"
         if scenario.time_cutoff_s is not None
-        else "制限なし"
+        else "無上限"
     )
     print_section(
-        f"シナリオ: {scenario.name} "
-        f"(D={scenario.max_transfer_distance_m:.0f}m / pen={scenario.fixed_transfer_penalty_s:.0f}s / "
-        f"stop={scenario.train_stop_penalty_s:.0f}s / cutoff={cutoff_str})"
+        f"情境：{scenario.name} "
+        f"(D={scenario.max_transfer_distance_m:.0f}m｜pen={scenario.fixed_transfer_penalty_s:.0f}s｜"
+        f"stop={scenario.train_stop_penalty_s:.0f}s｜cutoff={cutoff_str})"
     )
 
     t0 = time.time()
-    graph = RailwayGraph(rail_con, params=scenario, region=region)
-    stop_to_group = load_stop_to_group(rail_con, region=region)
+    topology = TopologyGraph.from_sqlite(
+        rail_con,
+        region=region,
+        params=scenario,
+        include_passthrough=False,
+    )
     print_dim(
-        f"  路網構築 ({time.time() - t0:.2f}s): {len(graph.adj):,} 停車ノード / {sum(len(v) for v in graph.adj.values()):,} 辺"
+        f"  路網建置（{time.time() - t0:.2f} 秒）：{topology.num_nodes:,} 個停靠節點｜{topology.edge_count:,} 條邊"
     )
 
     bc_dict, hc_dict = compute_group_centralities(
-        graph, stop_to_group, time_cutoff_s=scenario.time_cutoff_s
+        topology, time_cutoff_s=scenario.time_cutoff_s
     )
 
     # 轉為 DataFrame 計算排名（以 station_group.id 為評估單位）
@@ -391,7 +396,7 @@ def run_scenario(
         )
         out_con.execute(res_stmt, insert_rows)
     out_con.commit()
-    print_dim(f"  [{scenario.name}] {len(insert_rows):,} 駅グループを保存")
+    print_dim(f"  [{scenario.name}] 已儲存 {len(insert_rows):,} 個車站組")
 
 
 def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
@@ -408,7 +413,7 @@ def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
         out_con,
     )
     if df_all.empty:
-        print("查無結果數據，無法產出報告。")
+        print("查無結果資料，無法產出報告。")
         return pd.DataFrame(), []
 
     std_order = [sc.name for sc in STANDARD_SCENARIOS]
@@ -418,8 +423,8 @@ def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
     ]
 
     metrics = [
-        ("betweenness_centrality", "rank_bc", "Betweenness Centrality (媒介中心性)"),
-        ("harmonic_centrality", "rank_hc", "Harmonic Centrality (調和中心性)"),
+        ("betweenness_centrality", "rank_bc", "中介中心性 (Betweenness Centrality)"),
+        ("harmonic_centrality", "rank_hc", "調和中心性 (Harmonic Centrality)"),
     ]
 
     # 僅比較各攝動情境與 baseline 之相關係數（符合 OAT 單變量攝動設計）
@@ -435,7 +440,7 @@ def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
         spearman_matrices[metric_name] = spearman_mat
 
         if "baseline" in scenarios:
-            print_report_header(f"Spearman 順位相関 vs. baseline ({label})")
+            print_report_header(f"Spearman 排名相關係數 vs. baseline（{label}）")
             for s_b in scenarios:
                 if s_b == "baseline":
                     continue
@@ -464,7 +469,7 @@ def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
                     (df_all["scenario_id"] == "baseline") & (df_all[rank_col] <= top_k)
                 ]["station_id"]
             )
-            print_report_header(f"Top-{top_k} Jaccard 類似度 - {label}")
+            print_report_header(f"前 {top_k} 名 Jaccard 相似度 - {label}")
             for sc in scenarios:
                 if sc == "baseline":
                     continue
@@ -517,7 +522,7 @@ def evaluate_and_report(out_con: Connection) -> tuple[pd.DataFrame, list[dict]]:
                 )
 
                 print_dim(
-                    f"  最大順位変動 Top 3 ({metric_name.split('_')[0]} / {target_sc}):"
+                    f"  最大名次變動前 3 名（{metric_name.split('_')[0]}｜{target_sc}）："
                 )
                 for s_id, row in top_shifts.iterrows():
                     name = str(row["station_name"])
@@ -547,7 +552,7 @@ def run_sensitivity_pipeline(
     out_db = out_db_path.resolve()
 
     if not rail_db.exists():
-        print(f"[ERROR] 找不到鐵路資料庫: {rail_db}")
+        print(f"[ERROR] 找不到鐵路網路資料庫：{rail_db}")
         return 1
 
     out_db.parent.mkdir(parents=True, exist_ok=True)
@@ -559,18 +564,21 @@ def run_sensitivity_pipeline(
         selected_scenarios = [sc for sc in all_scenarios if sc.name in name_set]
         if not selected_scenarios:
             print(
-                f"[ERROR] 指定的情境名稱無效，可用名稱: {[sc.name for sc in all_scenarios]}"
+                f"[ERROR] 指定的情境名稱無效，可用名稱：{[sc.name for sc in all_scenarios]}"
             )
             return 1
 
     cutoff_label = (
-        f"{time_cutoff_s:.0f}秒 ({time_cutoff_s / 60.0:.0f}分)"
+        f"{time_cutoff_s:.0f} 秒（{time_cutoff_s / 60.0:.0f} 分鐘）"
         if time_cutoff_s is not None
-        else "なし（全域）"
+        else "無上限（全域）"
     )
-    region_label = region if region else "全国 (all)"
+    region_label = (
+        "東京圈 (tokyo)" if region == "tokyo"
+        else ("近畿圈 (kinki)" if region == "kinki" else "全國 (all)")
+    )
     print_task_header(
-        f"OAT 感度分析 ({region_label} / {cutoff_label})",
+        f"OAT 敏感度分析（{region_label}｜{cutoff_label}）",
         f"{rail_db.name} -> {out_db.name}",
     )
 
@@ -591,7 +599,7 @@ def run_sensitivity_pipeline(
         rail_engine.dispose()
         out_engine.dispose()
 
-    print_done(f"感度分析完了: {out_db}")
+    print_done(f"敏感度分析完成：{out_db}")
     return 0
 
 
@@ -691,6 +699,9 @@ def main() -> int:
         parser.error(
             "--output 僅能在單一區域與單一截斷模式時指定；多組合請改用 --output-dir"
         )
+
+    # 靜默前置資料檢查哨
+    check_centrality_calc_inputs(args.database, region=args.region if args.region in ("tokyo", "kinki") else None)
 
     output_dir = args.output_dir
     exit_code = 0

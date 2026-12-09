@@ -139,7 +139,7 @@ def get_transferable_stations(
     if station_id not in station_coords:
         return []
 
-    base_lon, base_lat, base_name, base_line = station_coords[station_id]
+    base_lon, base_lat, _base_name, _base_line = station_coords[station_id]
     results: list[dict[str, Any]] = []
 
     # 粗篩經緯度範圍 (0.008度約 700~900m)

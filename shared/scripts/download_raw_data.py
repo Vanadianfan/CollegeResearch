@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +19,18 @@ from download_economic_data import download_economic_data
 from download_n02_data import download_n02_data
 from download_population_data import download_population_data
 from download_s12_data import download_s12_data
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from shared.console import (
+    print_done,
+    print_error,
+    print_ok,
+    print_task_header,
+    print_warn,
+)
 
 # ---------------------------------------------------------------------------
 # Ekidata.jp parameters remain here because it is the only optional source
@@ -102,7 +116,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--list",
         action="store_true",
-        help="設定済みの保存先と URL を表示して終了します。",
+        help="僅顯示已設定的儲存路徑與下載網址後結束。",
+    )
+    parser.add_argument(
+        "--ensure",
+        action="store_true",
+        help="檢查所有原始資料是否齊全；既有且完整者直接略過，缺少者自動下載補齊。",
     )
     return parser.parse_args()
 
@@ -123,10 +142,10 @@ def print_downloads() -> None:
     download_s12_data(force=False, list_only=True)
     print("[population]")
     print("  raw_data/e-stat_population_2020_250m/")
-    print("    e-Stat T001142（一次メッシュ一覧を実行時に自動取得）")
+    print("    e-Stat T001142（執行時自動取得一次網格清單）")
     print("[economic]")
     print("  raw_data/e-stat_economic_2021_500m/")
-    print("    e-Stat T001162（一次メッシュ一覧を実行時に自動取得）")
+    print("    e-Stat T001162（執行時自動取得一次網格清單）")
     print("[ekidata]")
     for item in EKIDATA_DOWNLOADS:
         print(f"  {item.destination.relative_to(PROJECT_ROOT)}")
@@ -138,10 +157,8 @@ def request_headers(item: Download, ekidata_cookie: str | None) -> dict[str, str
     if item.requires_login:
         if not ekidata_cookie:
             raise RuntimeError(
-                "駅データ.jp は会員ログインが必要です。"
-                "ブラウザでログイン後、"
-                "--ekidata-cookie 'PHPSESSID=...' または環境変数 EKIDATA_COOKIE "
-                "を指定してください。"
+                "駅データ.jp 需要會員登入。請先於瀏覽器登入後，指定 "
+                "--ekidata-cookie 'PHPSESSID=...' 或設定環境變數 EKIDATA_COOKIE。"
             )
         headers["Cookie"] = ekidata_cookie
         headers["Referer"] = "https://ekidata.jp/dl/?p=1"
@@ -160,34 +177,35 @@ def download_to_temp(item: Download, ekidata_cookie: str | None) -> Path:
     )
 
     try:
-        with os.fdopen(file_handle, "wb") as output:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                content_type = response.headers.get_content_type()
-                if item.requires_login and content_type in {
-                    "text/html",
-                    "application/xhtml+xml",
-                }:
-                    raise RuntimeError(
-                        "駅データ.jp からログインページが返されました。"
-                        "Cookie の有効期限を確認してください。"
-                    )
+        with (
+            os.fdopen(file_handle, "wb") as output,
+            urllib.request.urlopen(request, timeout=60) as response,
+        ):
+            content_type = response.headers.get_content_type()
+            if item.requires_login and content_type in {
+                "text/html",
+                "application/xhtml+xml",
+            }:
+                raise RuntimeError(
+                    "駅データ.jp 回傳了登入頁面，請確認 Cookie 是否仍有效。"
+                )
 
-                downloaded = 0
-                while chunk := response.read(CHUNK_SIZE):
-                    output.write(chunk)
-                    digest.update(chunk)
-                    downloaded += len(chunk)
-                    print(
-                        f"\r  受信: {format_bytes(downloaded)}",
-                        end="",
-                        flush=True,
-                    )
+            downloaded = 0
+            while chunk := response.read(CHUNK_SIZE):
+                output.write(chunk)
+                digest.update(chunk)
+                downloaded += len(chunk)
+                print(
+                    f"\r  已接收：{format_bytes(downloaded)}",
+                    end="",
+                    flush=True,
+                )
         print()
         if downloaded == 0:
-            raise RuntimeError("空のファイルが返されました。")
+            raise RuntimeError("下載回傳了空檔案。")
         if item.sha256 and digest.hexdigest().lower() != item.sha256.lower():
             raise RuntimeError(
-                "SHA-256 が一致しません: "
+                "SHA-256 雜湊值不符："
                 f"expected={item.sha256}, actual={digest.hexdigest()}"
             )
         return temp_path
@@ -206,7 +224,7 @@ def install_file(temp_path: Path, destination: Path, force: bool) -> None:
 def fetch(item: Download, force: bool, ekidata_cookie: str | None) -> None:
     relative = item.destination.relative_to(PROJECT_ROOT)
     if item.destination.exists() and not force:
-        print(f"[SKIP] {item.name}: {relative} は既に存在します。")
+        print(f"[SKIP] {item.name}：{relative} 已存在。")
         return
 
     print(f"[GET]  {item.name}")
@@ -219,11 +237,129 @@ def fetch(item: Download, force: bool, ekidata_cookie: str | None) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+def _check_estat_dir(raw_dir: Path, prefix: str) -> tuple[bool, int]:
+    """檢查 e-Stat 網格 ZIP 資料夾與 manifest.json 是否齊全。"""
+    if not raw_dir.is_dir():
+        return False, 0
+    manifest_path = raw_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            codes = manifest.get("primary_mesh_codes") or []
+            if codes:
+                for code in codes:
+                    zp = raw_dir / f"{prefix}{code}.zip"
+                    if not zp.is_file() or not zipfile.is_zipfile(zp):
+                        return False, len(list(raw_dir.glob(f"{prefix}*.zip")))
+                return True, len(codes)
+        except (OSError, ValueError):
+            return False, 0
+    zips = sorted(raw_dir.glob(f"{prefix}*.zip"))
+    if zips and all(zipfile.is_zipfile(p) for p in zips):
+        return True, len(zips)
+    return False, len(zips)
+
+
+def ensure_raw_datasets(
+    *,
+    force: bool = False,
+    ekidata_cookie: str | None = None,
+) -> int:
+    """驗證全部原始資料是否存在；缺少公開資料集時自動下載補齊。"""
+    print_task_header("原始資料完整性檢查與補齊下載 (download_raw_data)")
+    missing_manual: list[str] = []
+
+    try:
+        # 1. N02-24
+        n02_utf8 = RAW_DATA_DIR / "N02-24_GML" / "UTF-8"
+        n02_ok = (
+            not force
+            and (n02_utf8 / "N02-24.xml").is_file()
+            and (n02_utf8 / "N02-24_RailroadSection.geojson").is_file()
+            and (n02_utf8 / "N02-24_Station.geojson").is_file()
+        )
+        if n02_ok:
+            print_ok("N02-24 鐵路資料已齊全（raw_data/N02-24_GML/）")
+        else:
+            download_n02_data(force=True)
+
+        # 2. S12-25
+        s12_xml = RAW_DATA_DIR / "S12-25_GML" / "UTF-8" / "S12-25.xml"
+        if not force and s12_xml.is_file():
+            print_ok("S12-25 進出站人次資料已齊全（raw_data/S12-25_GML/）")
+        else:
+            download_s12_data(force=True)
+
+        # 3. 2020 年 250 公尺居住人口網格 (T001142)
+        pop_dir = RAW_DATA_DIR / "e-stat_population_2020_250m"
+        pop_ok, pop_cnt = _check_estat_dir(pop_dir, "tblT001142Q")
+        if not force and pop_ok:
+            print_ok(
+                f"2020 年 250 公尺居住人口網格已齊全（{pop_cnt:,} 個 ZIP，raw_data/e-stat_population_2020_250m/）"
+            )
+        else:
+            download_population_data(
+                mesh_codes=None,
+                output=pop_dir,
+                force=force,
+                workers=4,
+            )
+
+        # 4. 2021 年 500 公尺經濟普查網格 (T001162)
+        econ_dir = RAW_DATA_DIR / "e-stat_economic_2021_500m"
+        econ_ok, econ_cnt = _check_estat_dir(econ_dir, "tblT001162H")
+        if not force and econ_ok:
+            print_ok(
+                f"2021 年 500 公尺經濟普查網格已齊全（{econ_cnt:,} 個 ZIP，raw_data/e-stat_economic_2021_500m/）"
+            )
+        else:
+            download_economic_data(
+                mesh_codes=None,
+                output=econ_dir,
+                force=force,
+                workers=4,
+            )
+
+        # 5. 駅データ.jp（會員登入資料）
+        eki_dir = RAW_DATA_DIR / "駅データ.jp"
+        eki_patterns = ("line*free.csv", "station*free.csv", "join*.csv")
+        eki_ok = (
+            not force
+            and eki_dir.is_dir()
+            and all(list(eki_dir.glob(p)) for p in eki_patterns)
+        )
+        if eki_ok:
+            print_ok("駅データ.jp 運行系統資料已齊全（raw_data/駅データ.jp/）")
+        elif ekidata_cookie:
+            for item in EKIDATA_DOWNLOADS:
+                fetch(item, force, ekidata_cookie)
+        else:
+            missing_manual.append(
+                "raw_data/駅データ.jp/ 缺少 line*free.csv、station*free.csv 或 join*.csv（需會員登入或設定 EKIDATA_COOKIE）"
+            )
+    except (OSError, RuntimeError, urllib.error.URLError) as exc:
+        print_error(f"原始資料下載失敗：{exc}")
+        return 1
+
+    if missing_manual:
+        for msg in missing_manual:
+            print_warn(msg)
+        return 1
+
+    print_done("全部原始資料檢查與準備完成。")
+    return 0
+
+
 def main() -> int:
     args = parse_args()
     if args.list:
         print_downloads()
         return 0
+    if args.ensure:
+        return ensure_raw_datasets(
+            force=args.force,
+            ekidata_cookie=args.ekidata_cookie,
+        )
 
     datasets = args.datasets or ["n02", "s12", "population", "economic"]
     try:
@@ -255,8 +391,7 @@ def main() -> int:
 
     if "ekidata" not in datasets:
         print(
-            "[INFO] 駅データ.jp は会員ログインが必要なため、"
-            "自動ダウンロード対象外です。"
+            "[INFO] 駅データ.jp 需要會員登入，因此不包含於預設自動下載範圍。"
         )
         print("       必要な場合は https://ekidata.jp/dl/ から取得してください。")
         print(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from itertools import pairwise
 
 from pyproj import Geod
 
@@ -34,11 +35,11 @@ def segment_length(start: Coord, end: Coord) -> float:
 
 
 def polyline_length(points: list[Coord]) -> float:
-    return sum(segment_length(start, end) for start, end in zip(points, points[1:]))
+    return sum(segment_length(start, end) for start, end in pairwise(points))
 
 
 def midpoint_along(points: list[Coord]) -> tuple[Coord, int, float, float]:
-    lengths = [segment_length(start, end) for start, end in zip(points, points[1:])]
+    lengths = [segment_length(start, end) for start, end in pairwise(points)]
     total = sum(lengths)
     target = total / 2
     accumulated = 0.0

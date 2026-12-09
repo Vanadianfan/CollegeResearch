@@ -104,6 +104,23 @@ def _compile_rename_column(element: RenameColumn, compiler: Any, **kw: Any) -> s
     return f"ALTER TABLE {table_name} RENAME COLUMN {old_col} TO {new_col}"
 
 
+class DropColumn(DDLElement):
+    """SQLite ALTER TABLE ... DROP COLUMN ... DDL construct."""
+
+    inherit_cache = False
+
+    def __init__(self, table: sa.Table, column_name: str) -> None:
+        self.table = table
+        self.column_name = _validate_pragma_identifier(column_name)
+
+
+@compiles(DropColumn, "sqlite")
+def _compile_drop_column(element: DropColumn, compiler: Any, **kw: Any) -> str:
+    table_name = compiler.preparer.format_table(element.table)
+    col_name = compiler.preparer.quote(element.column_name)
+    return f"ALTER TABLE {table_name} DROP COLUMN {col_name}"
+
+
 def get_user_version(connection: Connection) -> int:
     """Return SQLite PRAGMA user_version for an active SQLAlchemy connection."""
     return int(connection.execute(PragmaRead("user_version")).scalar_one())
