@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鉄道ネットワーク検証</title>
+<style>
+/* __STYLES__ */
+</style>
+</head>
+<body>
+<canvas id="map" role="img" aria-label="N02鉄道ネットワーク。塗りつぶし点は駅、中抜き点は分岐、線は接続、ラベルは測地距離を示します。"></canvas>
+<section class="hud" aria-live="polite">
+  <p id="counts"></p>
+  <p class="muted" id="hud-hint">ドラッグで移動、ホイールまたはトラックパッドの2本指操作で拡大・縮小。駅にカーソルを合わせると同じグループを強調表示します。</p>
+  <div class="legend" id="legend-default" aria-label="凡例">
+    <span><i class="dot station-dot"></i>駅</span>
+    <span><i class="dot junction-dot"></i>分岐</span>
+    <span><i class="dot line-dot"></i>接続</span>
+  </div>
+  <div class="voronoi-legend" id="legend-voronoi" aria-label="指標凡例"></div>
+</section>
+<div class="top-center-bars">
+  <nav class="region-bar" id="region-bar" role="tablist" aria-label="表示地域選択">
+    <button type="button" class="region-tab" data-region="legacy" role="tab" aria-selected="false">旧版全体</button>
+    <button type="button" class="region-tab active" data-region="all" role="tab" aria-selected="true">全体</button>
+    <button type="button" class="region-tab" data-region="tokyo" role="tab" aria-selected="false">首都圏</button>
+    <button type="button" class="region-tab" data-region="kinki" role="tab" aria-selected="false">近畿圏</button>
+  </nav>
+  <div class="mode-slider" id="mode-slider" role="radiogroup" aria-label="表示切替" data-mode="station">
+    <span class="mode-slider-thumb" aria-hidden="true"></span>
+    <button type="button" class="mode-option active" data-mode="station" role="radio" aria-checked="true">駅・接続</button>
+    <button type="button" class="mode-option" data-mode="route" role="radio" aria-checked="false">路線</button>
+    <button type="button" class="mode-option" data-mode="passengers" role="radio" aria-checked="false">乗降客数</button>
+    <div class="mode-dropdown-wrap" id="mode-cent-wrap" data-dropdown="centrality">
+      <button type="button" class="mode-option" id="mode-cent-btn" data-mode="centrality" role="radio" aria-checked="false" disabled aria-disabled="true" title="首都圏または近畿圏を選択すると利用できます">構造中心性<span class="mode-sub-tag" id="mode-cent-tag">媒介</span></button>
+      <div class="mode-popover" id="cent-popover" role="menu" aria-label="構造中心性指標選択">
+        <button type="button" class="mode-choice active" data-target-mode="centrality" data-metric="betweenness" role="menuitemradio" aria-checked="true">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>媒介中心性</strong><small>中継・結節拠点（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" class="mode-choice" data-target-mode="centrality" data-metric="harmonic" role="menuitemradio" aria-checked="false">
+          <span class="mode-choice-dot dot-secondary"></span>
+          <span class="mode-choice-text"><strong>調和中心性</strong><small>時間到達効率（線形）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+      </div>
+    </div>
+    <div class="mode-dropdown-wrap" id="mode-pop-wrap" data-dropdown="population">
+      <button type="button" class="mode-option" data-mode="population" role="radio" aria-checked="false">周辺人口<span class="mode-sub-tag" id="mode-pop-tag">居住</span></button>
+      <div class="mode-popover" id="pop-popover" role="menu" aria-label="周辺人口指標選択">
+        <button type="button" class="mode-choice active" data-target-mode="population" data-metric="residents" role="menuitemradio" aria-checked="true">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>居住人口</strong><small>2020年・夜間常住（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" class="mode-choice" data-target-mode="population" data-metric="employees" role="menuitemradio" aria-checked="false">
+          <span class="mode-choice-dot dot-secondary"></span>
+          <span class="mode-choice-text"><strong>従業者数（就業）</strong><small>2021年・昼間就業（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+      </div>
+    </div>
+    <div class="mode-dropdown-wrap" id="mode-detour-wrap" data-dropdown="detour">
+      <button type="button" class="mode-option" id="mode-detour-btn" data-mode="detour" role="radio" aria-checked="false" disabled aria-disabled="true" title="首都圏または近畿圏を選択すると利用できます">迂回コスト<span class="mode-sub-tag" id="mode-detour-tag">ΔE</span></button>
+      <div class="mode-popover" id="detour-popover" role="menu" aria-label="迂回コスト指標選択">
+        <button type="button" class="mode-choice active" data-target-mode="detour" data-metric="efficiency_loss" role="menuitemradio" aria-checked="true">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>効率損失 ΔE</strong><small>総合脆弱度（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" class="mode-choice" data-target-mode="detour" data-metric="detour_time" role="menuitemradio" aria-checked="false">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>平均迂回増分</strong><small>可達ODの追加時間・秒（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" class="mode-choice" data-target-mode="detour" data-metric="detour_ratio" role="menuitemradio" aria-checked="false">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>平均迂回倍率</strong><small>所要時間の相対増加率（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" class="mode-choice" data-target-mode="detour" data-metric="cutoff_loss" role="menuitemradio" aria-checked="false">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>超過損失比率</strong><small>120分超過OD比率（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+        <button type="button" class="mode-choice" data-target-mode="detour" data-metric="disconnect" role="menuitemradio" aria-checked="false">
+          <span class="mode-choice-dot dot-primary"></span>
+          <span class="mode-choice-text"><strong>分断OD比率</strong><small>到達不能OD比率（対数）</small></span>
+          <span class="mode-choice-check" aria-hidden="true">✓</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="top-controls">
+  <button class="reset" id="reset" type="button">全体を表示</button>
+</div>
+<div class="map-scale-bar" id="scale-bar" role="status" aria-label="縮尺"></div>
+<aside class="detail" id="detail" aria-live="polite">ノードまたは接続にカーソルを合わせるか、クリックすると詳細を表示します。</aside>
+<div class="locked-card" id="locked-card" style="display:none;"></div>
+<script id="network-data" type="application/json">__NETWORK_DATA__</script>
+<script>
+/* __SCRIPTS__ */
+</script>
+</body>
+</html>

@@ -1,3 +1,7 @@
+"""國土數值情報 N02 原始資料互動視覺化（Matplotlib）。"""
+
+from __future__ import annotations
+
 import geopandas as gpd
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
@@ -9,7 +13,7 @@ from shared.preflight import check_raw_n02_inputs
 CJK_FONT = font_manager.FontProperties(fname="/System/Library/Fonts/STHeiti Medium.ttc")
 
 
-def zoom_at_cursor(event):
+def zoom_at_cursor(event) -> None:
     """使用觸控板雙指捲動或滑鼠滾輪，以游標位置為中心縮放。"""
     ax = event.inaxes
     if ax is None or event.xdata is None or event.ydata is None:
@@ -40,7 +44,7 @@ def zoom_at_cursor(event):
     event.canvas.draw_idle()
 
 
-def main():
+def main() -> None:
     check_raw_n02_inputs(N02_UTF8_ROOT)
     railways = gpd.read_file(
         N02_UTF8_ROOT / f"{N02_DATASET_ID}_RailroadSection.geojson"
@@ -57,7 +61,3 @@ def main():
     ax.set_title("觸控板雙指上下滑動或滾輪縮放", fontproperties=CJK_FONT)
     ax.figure.canvas.mpl_connect("scroll_event", zoom_at_cursor)
     plt.show()
-
-
-if __name__ == "__main__":
-    main()

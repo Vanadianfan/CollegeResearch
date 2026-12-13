@@ -1,3 +1,5 @@
+"""駅データ.jp 原始資料互動視覺化（Matplotlib）。"""
+
 from __future__ import annotations
 
 import argparse
@@ -274,7 +276,3 @@ def main() -> None:
         print(f"已儲存圖片：{args.output}")
     else:
         plt.show()
-
-
-if __name__ == "__main__":
-    main()

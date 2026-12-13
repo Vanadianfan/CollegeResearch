@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>東京圏 人口メッシュ可視化（居住人口・従業者数）</title>
+<style>
+/* __STYLES__ */
+</style>
+</head>
+<body>
+<canvas id="map" aria-label="東京圏 居住人口・従業者数メッシュ可視化"></canvas>
+<div id="modeBar" class="panel" role="tablist" aria-label="表示モード切替">
+  <button class="mode-btn active" data-mode="residents" role="tab" aria-selected="true">居住人口（2020年・250m）</button>
+  <button class="mode-btn" data-mode="employees" role="tab" aria-selected="false">従業者数（2021年・500m）</button>
+</div>
+<div id="summary" class="panel"></div>
+<div id="scaleBar" class="map-scale-bar" role="status" aria-label="縮尺"></div>
+<div id="detail" class="panel"><span class="muted">メッシュにカーソルを合わせてください</span></div>
+<script id="population-data" type="application/json">__POPULATION_DATA__</script>
+<script>
+/* __SCRIPTS__ */
+</script>
+</body>
+</html>

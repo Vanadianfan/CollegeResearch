@@ -91,10 +91,11 @@ $$
 $$
 
 - **保存指標**：総合指標に加え、到達可能ODの迂回増分と時間超過・分断損失を区別して保持する（圏外は `NULL`）。
-  - `regional_efficiency_loss`：ネットワーク調和効率損失 $\Delta E(G_k)$（総合脆弱度）。
-  - `regional_detour_time_s` / `regional_detour_ratio`：除去後も $T_{\text{cutoff}}$ 以内で到達可能な迂回ODの平均所要時間増分（秒）および平均迂回倍率 $(d_{-k} - d_0) / d_0$。
-  - `regional_cutoff_loss_ratio`：トポロジ上は連結を維持しつつ迂回により $T_{\text{cutoff}}$ を超過したOD比率。
-  - `regional_disconnect_ratio`：路線分断によりトポロジ上完全に到達不能（$d_{-k} = \infty$）となったOD比率。
+  - **効率損失 $\Delta E$（`efficiency_loss`）**：ネットワーク調和効率損失 $\Delta E(G_k)$（総合脆弱度）。
+  - **平均迂回増分（`detour_time_s`）**：除去後も $T_{\text{cutoff}}$ 以内で到達可能な迂回ODの平均所要時間増分（秒）。
+  - **平均迂回倍率（`detour_ratio`）**：除去後も $T_{\text{cutoff}}$ 以内で到達可能な迂回ODの平均迂回倍率 $(d_{-k} - d_0) / d_0$。
+  - **超過損失比率（`cutoff_loss_ratio`）**：トポロジ上は連結を維持しつつ迂回により $T_{\text{cutoff}}$ を超過したOD比率。
+  - **分断OD比率（`disconnect_ratio`）**：路線分断によりトポロジ上完全に到達不能（$d_{-k} = \infty$）となったOD比率。
 - **厳密高速計算と検証**：出発駅グループを外側ループとした最短経路木（SPT）内部ノード剪定および動的SPT局所修復により、全駅除去再計算と数学的に完全等価な値を高速算出し、無作為抽出した 10 駅グループの愚直再計算と照合して一致を検証する。
 
 ---
