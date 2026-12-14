@@ -10,7 +10,7 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import IO
@@ -221,23 +221,35 @@ def apply_group_passengers(
     n02_stations: list[RawStation],
     s12_curves: dict[str, list[list[Coord]]],
     s12_stations: list[RawPassengerStation],
+    *,
+    group_code_map: Mapping[str, str] | None = None,
 ) -> PassengerAggregationSummary:
     """Attach conservative 2024 S12 totals to the model's group rows."""
 
     group_rows: list[StationGroupRow] = model["group_rows"]  # type: ignore[assignment]
     issues: list[ImportIssue] = model["issues"]  # type: ignore[assignment]
-    all_group_codes = {station.group_code for station in n02_stations}
+    merge_map: Mapping[str, str] = (
+        model.get("group_code_map", {})  # type: ignore[assignment]
+        if group_code_map is None
+        else group_code_map
+    )
+
+    def canonical_group(code: str) -> str:
+        return merge_map.get(code, code)
+
+    all_group_codes = {canonical_group(station.group_code) for station in n02_stations}
 
     groups_by_station_code: dict[str, set[str]] = defaultdict(set)
     groups_by_geometry: dict[tuple[tuple[Coord, ...], ...], set[str]] = defaultdict(
         set
     )
     for station in n02_stations:
+        c_group = canonical_group(station.group_code)
         if station.station_code:
-            groups_by_station_code[station.station_code].add(station.group_code)
+            groups_by_station_code[station.station_code].add(c_group)
         parts = n02_curves.get(station.curve_id, [])
         if parts:
-            groups_by_geometry[curve_signature(parts)].add(station.group_code)
+            groups_by_geometry[curve_signature(parts)].add(c_group)
 
     records_by_group: dict[str, list[RawPassengerStation]] = defaultdict(list)
     mapped_counts = {"station_code": 0, "geometry": 0, "group_code": 0}
@@ -271,8 +283,9 @@ def apply_group_passengers(
         by_geometry = (
             next(iter(geometry_candidates)) if len(geometry_candidates) == 1 else None
         )
+        record_group = canonical_group(record.group_code)
         by_group_code = (
-            record.group_code if record.group_code in all_group_codes else None
+            record_group if record_group in all_group_codes else None
         )
         resolved = {value for value in (by_code, by_geometry, by_group_code) if value}
         if len(resolved) > 1:

@@ -204,7 +204,14 @@ class SplitMergeCorrection:
     edge_pairs: tuple[tuple[int, int], tuple[int, int]]
 
 
-Correction = UnfoldMergeCorrection | SplitMergeCorrection
+@dataclass(frozen=True)
+class MergeGroupCorrection:
+    line_no: int
+    target_group_code: str
+    source_group_codes: tuple[str, ...]
+
+
+Correction = UnfoldMergeCorrection | SplitMergeCorrection | MergeGroupCorrection
 
 
 @dataclass(frozen=True)
@@ -227,7 +234,17 @@ class AppliedSplitMergeCorrection:
     distance_ms: tuple[float, float]
 
 
-AppliedCorrectionResult = AppliedCorrection | AppliedSplitMergeCorrection
+@dataclass(frozen=True)
+class AppliedMergeGroupCorrection:
+    line_no: int
+    target_group_code: str
+    source_group_codes: tuple[str, ...]
+    reassigned_station_count: int
+
+
+AppliedCorrectionResult = (
+    AppliedCorrection | AppliedSplitMergeCorrection | AppliedMergeGroupCorrection
+)
 
 
 @dataclass(frozen=True)

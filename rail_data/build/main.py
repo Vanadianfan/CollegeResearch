@@ -39,7 +39,9 @@ from .builder import build_database_model
 from .corrections import load_corrections
 from .geometry import DEFAULT_POINT_ON_SEGMENT_TOLERANCE
 from .models import (
+    AppliedCorrection,
     AppliedCorrectionResult,
+    AppliedMergeGroupCorrection,
     AppliedSplitMergeCorrection,
     Correction,
     ImportIssue,
@@ -149,16 +151,26 @@ def print_summary(
         f"無主紀錄={passenger_summary.missing_primary_group_count:,}、"
         f"該年度無車站={passenger_summary.no_station_group_count:,}）"
     )
-    um_cnt = sum(1 for c in applied_corrections if not isinstance(c, AppliedSplitMergeCorrection))
-    sm_cnt = len(applied_corrections) - um_cnt
+    um_cnt = sum(1 for c in applied_corrections if isinstance(c, AppliedCorrection))
+    sm_cnt = sum(1 for c in applied_corrections if isinstance(c, AppliedSplitMergeCorrection))
+    mg_cnt = sum(1 for c in applied_corrections if isinstance(c, AppliedMergeGroupCorrection))
     skip_suffix = f"｜略過 {len(skipped_corrections):,} 筆" if skipped_corrections else ""
-    print(f"  手動修正：已套用 {len(applied_corrections):,} 筆（UM={um_cnt}, SM={sm_cnt}）{skip_suffix}")
+    print(
+        f"  手動修正：已套用 {len(applied_corrections):,} 筆"
+        f"（UM={um_cnt}, SM={sm_cnt}, MG={mg_cnt}）{skip_suffix}"
+    )
 
     if verbose:
         for correction in applied_corrections:
             if isinstance(correction, AppliedSplitMergeCorrection):
                 source_pairs = " ".join(f"{a}+{b}" for a, b in correction.source_edge_pairs)
                 print_dim(f"    第 {correction.line_no} 行：SM node={correction.junction_node_id} pairs={source_pairs}")
+            elif isinstance(correction, AppliedMergeGroupCorrection):
+                sources = " ".join(correction.source_group_codes)
+                print_dim(
+                    f"    第 {correction.line_no} 行：MG target={correction.target_group_code} "
+                    f"sources={sources} (reassigned={correction.reassigned_station_count})"
+                )
             else:
                 source_path = " ".join(
                     f"{edge_id}{'+' if forward else '-'}" for edge_id, forward in correction.source_edge_refs
@@ -237,6 +249,7 @@ def main() -> None:
                 stations,
                 s12_curves,
                 s12_stations,
+                group_code_map=model.get("group_code_map"),  # type: ignore[arg-type]
             )
             issues: list[ImportIssue] = model["issues"]  # type: ignore[assignment]
             applied_corrections: list[AppliedCorrectionResult] = model[

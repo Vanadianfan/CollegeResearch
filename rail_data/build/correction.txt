@@ -13,3 +13,12 @@ SM 166897 1249+1261 1250+1262
 SM 166755 1250+1251 1248+1249
 SM 275553 4782+4783 4777+4781
 SM 36792  5805+5806 5796+5804
+
+# MG <target_group_code> <source_group_code> [<source_group_code> ...]
+# Merge split N02 station groups belonging to the same physical station
+# (same station name, same operator, and S12-25 duplicate2024=2).
+# Keeps <target_group_code> and reassigns all stations in <source_group_code>
+# to it before topology, operational-network, and passenger aggregation.
+MG 003390 003379  # 池袋: 東京地下鉄 13号線副都心線 -> 池袋主群組
+MG 003766 003785  # 東京: 東日本旅客鉄道 京葉線 -> 東京主群組
+MG 004297 004301  # 武蔵小杉: 東日本旅客鉄道 東海道線(横須賀・湘南新宿線) -> 武蔵小杉主群組

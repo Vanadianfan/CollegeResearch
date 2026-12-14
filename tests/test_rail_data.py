@@ -5,9 +5,14 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import pytest
+
 from rail_data.build.builder import build_database_model
+from rail_data.build.corrections import build_group_merge_map, load_corrections
 from rail_data.build.geometry import midpoint_along, polyline_length, segment_length
 from rail_data.build.models import (
+    AppliedMergeGroupCorrection,
+    MergeGroupCorrection,
     RawPassengerStation,
     RawSection,
     RawStation,
@@ -159,5 +164,103 @@ def test_topology_model_and_fail_closed_passengers(tmp_path: Path) -> None:
             )
             assert val_summary.numeric_group_count == 1
             assert val_summary.null_group_count == 1
+    finally:
+        engine.dispose()
+
+
+def test_merge_group_correction_parsing_build_and_passenger_validation(
+    tmp_path: Path,
+) -> None:
+    corr_path = tmp_path / "correction.txt"
+    corr_path.write_text(
+        """
+# Merge detached duplicate2024=2 platform back into main station group
+MG 003390 003379  # 池袋
+""",
+        encoding="utf-8",
+    )
+    corrections = load_corrections(corr_path)
+    assert len(corrections) == 1
+    assert isinstance(corrections[0], MergeGroupCorrection)
+    assert corrections[0].target_group_code == "003390"
+    assert corrections[0].source_group_codes == ("003379",)
+    assert build_group_merge_map(corrections) == {"003379": "003390"}
+
+    # Reject chained/conflicting MG directives
+    bad_corr = tmp_path / "bad_correction.txt"
+    bad_corr.write_text("MG 003390 003379\nMG 003379 003380\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="既に別の MG"):
+        load_corrections(bad_corr)
+
+    rk_main = RouteKey("12", "4", "丸ノ内線", "東京地下鉄")
+    rk_sub = RouteKey("12", "4", "副都心線", "東京地下鉄")
+    curves = {
+        "c_main": [[(139.7100, 35.7295), (139.7110, 35.7295)]],
+        "c_sub": [[(139.7070, 35.7305), (139.7080, 35.7305)]],
+    }
+    sections = [
+        RawSection("rs_1", "c_main", rk_main),
+        RawSection("rs_2", "c_sub", rk_sub),
+    ]
+    stations = [
+        RawStation("st_1", "c_main", rk_main, "池袋", "003390", "003390", ["rs_1"]),
+        RawStation("st_2", "c_sub", rk_sub, "池袋", "003379", "003379", ["rs_2"]),
+    ]
+
+    model = build_database_model(
+        curves,
+        sections,
+        stations,
+        selected_line_names=None,
+        point_tolerance=5e-8,
+        corrections=corrections,
+    )
+    group_rows = model["group_rows"]
+    assert len(group_rows) == 1
+    assert group_rows[0].group_code == "003390"
+    assert group_rows[0].station_count == 2
+    assert len({s.group_id for s in model["station_rows"]}) == 1
+    assert any(
+        isinstance(c, AppliedMergeGroupCorrection) and c.reassigned_station_count == 1
+        for c in model["applied_corrections"]
+    )
+
+    s12_stations = [
+        RawPassengerStation("s12_main", "c_main", rk_main, "池袋", "003390", "003390", "1", "1", 500000),
+        RawPassengerStation("s12_sub", "c_sub", rk_sub, "池袋", "003379", "003379", "2", "1", 0),
+    ]
+    agg = apply_group_passengers(model, curves, stations, curves, s12_stations)
+    assert agg.available_group_count == 1
+    assert group_rows[0].passengers == 500000
+
+    db_path = tmp_path / "merged_rail.sqlite"
+    engine = create_sqlite_engine(db_path, foreign_keys=True)
+    try:
+        with engine.begin() as con:
+            create_schema(con)
+            con.execute(
+                StationGroup.__table__.insert(),
+                [
+                    {
+                        "id": g.id,
+                        "group_code": g.group_code,
+                        "display_name": g.display_name,
+                        "station_count": g.station_count,
+                        "passengers": g.passengers,
+                    }
+                    for g in group_rows
+                ],
+            )
+            val_summary = validate_station_group_passengers(
+                con,
+                curves,
+                stations,
+                curves,
+                s12_stations,
+                group_code_map=model["group_code_map"],
+            )
+            assert val_summary.database_group_count == 1
+            assert val_summary.numeric_group_count == 1
+            assert val_summary.null_group_count == 0
     finally:
         engine.dispose()

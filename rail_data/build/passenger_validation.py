@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from rail_data.paths import PROJECT_ROOT
 from rail_data.schema import StationGroup, connect_database
 from shared.console import print_dim, print_ok, print_task_header
 
+from .corrections import build_group_merge_map, load_corrections
 from .geometry import curve_signature
 from .models import Coord, RawPassengerStation, RawStation
 from .passengers import locate_s12_input, parse_s12_2024
@@ -98,20 +100,28 @@ def _reverse_index_s12_records(
     n02_stations: list[RawStation],
     s12_curves: dict[str, list[list[Coord]]],
     s12_stations: list[RawPassengerStation],
+    *,
+    group_code_map: Mapping[str, str] | None = None,
 ) -> dict[str, list[RawPassengerStation]]:
     """Independently map S12 rows back to their unique N02 group code."""
 
-    all_group_codes = {station.group_code for station in n02_stations}
+    merge_map: Mapping[str, str] = group_code_map or {}
+
+    def canonical_group(code: str) -> str:
+        return merge_map.get(code, code)
+
+    all_group_codes = {canonical_group(station.group_code) for station in n02_stations}
     groups_by_station_code: dict[str, set[str]] = defaultdict(set)
     groups_by_geometry: dict[tuple[tuple[Coord, ...], ...], set[str]] = defaultdict(
         set
     )
     for station in n02_stations:
+        c_group = canonical_group(station.group_code)
         if station.station_code:
-            groups_by_station_code[station.station_code].add(station.group_code)
+            groups_by_station_code[station.station_code].add(c_group)
         parts = n02_curves.get(station.curve_id, [])
         if parts:
-            groups_by_geometry[curve_signature(parts)].add(station.group_code)
+            groups_by_geometry[curve_signature(parts)].add(c_group)
 
     records_by_group: dict[str, list[RawPassengerStation]] = defaultdict(list)
     seen_source_ids: set[str] = set()
@@ -138,8 +148,9 @@ def _reverse_index_s12_records(
         by_geometry = (
             next(iter(geometry_candidates)) if len(geometry_candidates) == 1 else None
         )
+        record_group = canonical_group(record.group_code)
         by_group_code = (
-            record.group_code if record.group_code in all_group_codes else None
+            record_group if record_group in all_group_codes else None
         )
         resolved = {value for value in (by_code, by_geometry, by_group_code) if value}
         if len(resolved) > 1:
@@ -201,16 +212,23 @@ def validate_station_group_passengers(
     n02_stations: list[RawStation],
     s12_curves: dict[str, list[list[Coord]]],
     s12_stations: list[RawPassengerStation],
+    *,
+    group_code_map: Mapping[str, str] | None = None,
 ) -> PassengerReverseValidationSummary:
     """Prove persisted values and every NULL against an independent reverse scan."""
 
+    merge_map: Mapping[str, str] = group_code_map or {}
     records_by_group = _reverse_index_s12_records(
         n02_curves,
         n02_stations,
         s12_curves,
         s12_stations,
+        group_code_map=merge_map,
     )
-    n02_group_codes = {station.group_code for station in n02_stations}
+    n02_group_codes = {
+        merge_map.get(station.group_code, station.group_code)
+        for station in n02_stations
+    }
     database_rows = connection.execute(
         select(
             StationGroup.id,
@@ -363,6 +381,12 @@ def parse_args() -> argparse.Namespace:
         help="S12-25 XML、ZIP 或 S12-25_GML 資料夾路徑",
     )
     parser.add_argument(
+        "--corrections",
+        type=Path,
+        default=Path(__file__).with_name("correction.txt"),
+        help="車站組合併（MG）等手動修正檔案路徑（預設：rail_data/build/correction.txt）",
+    )
+    parser.add_argument(
         "--show-null-details",
         action="store_true",
         help="列出所有 NULL 車站組與判斷依據。",
@@ -375,6 +399,11 @@ def main() -> None:
     print_task_header("進出站人次獨立反向驗證 (rail_data.build.passenger_validation)")
     n02_input = locate_input(args.input)
     s12_input = locate_s12_input(args.s12_input)
+    group_code_map = (
+        build_group_merge_map(load_corrections(args.corrections))
+        if args.corrections and args.corrections.expanduser().is_file()
+        else {}
+    )
     n02_curves, _, n02_stations = parse_n02(n02_input)
     s12_curves, s12_stations = parse_s12_2024(s12_input)
     with connect_database(args.database) as connection:
@@ -385,6 +414,7 @@ def main() -> None:
                 n02_stations,
                 s12_curves,
                 s12_stations,
+                group_code_map=group_code_map,
             )
         except RuntimeError as error:
             print(f"[ERROR] {error}", file=sys.stderr)

@@ -7,7 +7,7 @@ import math
 from collections import Counter, defaultdict, deque
 from itertools import pairwise
 
-from .corrections import apply_corrections
+from .corrections import apply_corrections, apply_group_merge_corrections
 from .directions import assign_left_running_parallel_directions
 from .geometry import (
     add_split,
@@ -95,11 +95,26 @@ def build_database_model(
     selected_stations = [
         station for station in raw_stations if station.route_key in selected_route_keys
     ]
-    group_codes = sorted({station.group_code for station in selected_stations})
+    group_code_map, applied_mg_corrections, skipped_mg_corrections = (
+        apply_group_merge_corrections(
+            corrections,
+            selected_stations,
+            allow_unavailable=selected_line_names is not None,
+        )
+    )
+    group_codes = sorted(
+        {
+            group_code_map.get(station.group_code, station.group_code)
+            for station in selected_stations
+        }
+    )
     group_id_by_code = {code: index for index, code in enumerate(group_codes, start=1)}
     group_name_counts: dict[str, Counter[str]] = defaultdict(Counter)
     for station in selected_stations:
-        group_name_counts[station.group_code][station.name] += 1
+        canonical_group_code = group_code_map.get(
+            station.group_code, station.group_code
+        )
+        group_name_counts[canonical_group_code][station.name] += 1
 
     station_rows: list[StationRow] = []
     component_drafts: list[ComponentDraft] = []
@@ -144,7 +159,9 @@ def build_database_model(
                 id=station_id,
                 source_id=raw_station.source_id,
                 station_code=raw_station.station_code,
-                group_id=group_id_by_code[raw_station.group_code],
+                group_id=group_id_by_code[
+                    group_code_map.get(raw_station.group_code, raw_station.group_code)
+                ],
                 line_id=line_id_by_key[raw_station.route_key],
                 name=raw_station.name,
                 geometry_length_m=geometry_length,
@@ -539,7 +556,7 @@ def build_database_model(
                 )
             )
 
-    applied_corrections, skipped_corrections = apply_corrections(
+    applied_topo_corrections, skipped_topo_corrections = apply_corrections(
         corrections,
         nodes,
         segments,
@@ -548,6 +565,8 @@ def build_database_model(
         graph_edges,
         allow_unavailable=selected_line_names is not None,
     )
+    applied_corrections = [*applied_topo_corrections, *applied_mg_corrections]
+    skipped_corrections = [*skipped_topo_corrections, *skipped_mg_corrections]
     graph_edge_by_id = {edge.id: edge for edge in graph_edges}
     parallel_direction_assignments, parallel_direction_skips = (
         assign_left_running_parallel_directions(
@@ -778,6 +797,7 @@ def build_database_model(
         "graph_edges": graph_edges,
         "connections": connections,
         "issues": issues,
+        "group_code_map": group_code_map,
         "applied_corrections": applied_corrections,
         "skipped_corrections": skipped_corrections,
         "parallel_direction_assignments": parallel_direction_assignments,

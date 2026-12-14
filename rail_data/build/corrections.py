@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from .models import (
     AnchorRow,
     AppliedCorrection,
     AppliedCorrectionResult,
+    AppliedMergeGroupCorrection,
     AppliedSplitMergeCorrection,
     Correction,
     GraphEdgeRow,
     LineComponentRow,
+    MergeGroupCorrection,
     NodeRow,
+    RawStation,
     SegmentRow,
     SplitMergeCorrection,
     UnfoldMergeCorrection,
@@ -25,6 +29,8 @@ def load_corrections(path: Path) -> list[Correction]:
         raise FileNotFoundError(f"修正ファイルが見つかりません: {correction_path}")
 
     corrections: list[Correction] = []
+    mg_sources: dict[str, str] = {}
+    mg_targets: set[str] = set()
     for line_no, raw_line in enumerate(
         correction_path.read_text(encoding="utf-8").splitlines(), start=1
     ):
@@ -33,10 +39,62 @@ def load_corrections(path: Path) -> list[Correction]:
             continue
         fields = content.split()
         command = fields[0]
-        if command not in {"UM", "SM"}:
+        if command not in {"UM", "SM", "MG"}:
             raise ValueError(
                 f"{correction_path}:{line_no}: 未対応の修正命令 {command!r}"
             )
+        if command == "MG":
+            if len(fields) < 3:
+                raise ValueError(
+                    f"{correction_path}:{line_no}: MG は "
+                    "<target_group_code> <source_group_code> [...] "
+                    "の2引数以上が必要です。"
+                )
+            target_code = fields[1]
+            source_codes = fields[2:]
+            for code in (target_code, *source_codes):
+                if not code.isdigit():
+                    raise ValueError(
+                        f"{correction_path}:{line_no}: MG の group_code は "
+                        f"数字コードで指定してください: {code!r}"
+                    )
+            if len(set(source_codes)) != len(source_codes):
+                raise ValueError(
+                    f"{correction_path}:{line_no}: MG で同じ source_group_code "
+                    "を重複指定できません。"
+                )
+            if target_code in source_codes:
+                raise ValueError(
+                    f"{correction_path}:{line_no}: MG で target_group_code "
+                    f"{target_code!r} を自身に統合できません。"
+                )
+            if target_code in mg_sources:
+                raise ValueError(
+                    f"{correction_path}:{line_no}: MG の統合先 {target_code!r} は "
+                    "既に別の MG 命令の統合元として指定されています。"
+                )
+            for src in source_codes:
+                if src in mg_sources:
+                    raise ValueError(
+                        f"{correction_path}:{line_no}: MG の統合元 {src!r} が "
+                        "複数の MG 命令で重複指定されています。"
+                    )
+                if src in mg_targets:
+                    raise ValueError(
+                        f"{correction_path}:{line_no}: MG の統合元 {src!r} は "
+                        "既に別の MG 命令の統合先として指定されています。"
+                    )
+                mg_sources[src] = target_code
+            mg_targets.add(target_code)
+            corrections.append(
+                MergeGroupCorrection(
+                    line_no=line_no,
+                    target_group_code=target_code,
+                    source_group_codes=tuple(source_codes),
+                )
+            )
+            continue
+
         expected_fields = 5 if command == "UM" else 4
         if len(fields) != expected_fields:
             syntax = (
@@ -103,6 +161,66 @@ def load_corrections(path: Path) -> list[Correction]:
     return corrections
 
 
+def build_group_merge_map(corrections: Sequence[Correction]) -> dict[str, str]:
+    """Return ``source_group_code -> target_group_code`` map for all MG commands."""
+    mapping: dict[str, str] = {}
+    for correction in corrections:
+        if not isinstance(correction, MergeGroupCorrection):
+            continue
+        for source_code in correction.source_group_codes:
+            mapping[source_code] = correction.target_group_code
+    return mapping
+
+
+def apply_group_merge_corrections(
+    corrections: Sequence[Correction],
+    stations: Sequence[RawStation],
+    *,
+    allow_unavailable: bool,
+) -> tuple[dict[str, str], list[AppliedMergeGroupCorrection], list[MergeGroupCorrection]]:
+    """Validate and resolve MG station-group merges against selected N02 stations."""
+    mg_corrections = [
+        correction
+        for correction in corrections
+        if isinstance(correction, MergeGroupCorrection)
+    ]
+    present_codes = {station.group_code for station in stations}
+    station_counts: dict[str, int] = {}
+    for station in stations:
+        station_counts[station.group_code] = station_counts.get(station.group_code, 0) + 1
+
+    group_code_map: dict[str, str] = {}
+    applied: list[AppliedMergeGroupCorrection] = []
+    skipped: list[MergeGroupCorrection] = []
+    for correction in mg_corrections:
+        missing = [
+            code
+            for code in (correction.target_group_code, *correction.source_group_codes)
+            if code not in present_codes
+        ]
+        if missing:
+            if allow_unavailable:
+                skipped.append(correction)
+                continue
+            raise ValueError(
+                f"correction.txt:{correction.line_no}: MG 指定の group_code が "
+                f"N02 駅データに存在しません: {', '.join(missing)}"
+            )
+        reassigned = 0
+        for source_code in correction.source_group_codes:
+            group_code_map[source_code] = correction.target_group_code
+            reassigned += station_counts.get(source_code, 0)
+        applied.append(
+            AppliedMergeGroupCorrection(
+                line_no=correction.line_no,
+                target_group_code=correction.target_group_code,
+                source_group_codes=correction.source_group_codes,
+                reassigned_station_count=reassigned,
+            )
+        )
+    return group_code_map, applied, skipped
+
+
 def apply_corrections(
     corrections: list[Correction],
     nodes: list[NodeRow],
@@ -124,7 +242,11 @@ def apply_corrections(
         # correction.txt uses IDs from the deterministic full build.  A
         # --line-name subset has a different ID space, so applying them there
         # could silently target the wrong topology.
-        return applied, list(corrections)
+        return applied, [
+            correction
+            for correction in corrections
+            if not isinstance(correction, MergeGroupCorrection)
+        ]
 
     def edge_endpoints(edge: GraphEdgeRow, forward: int) -> tuple[int, int]:
         if forward:
@@ -353,6 +475,8 @@ def apply_corrections(
         return split_node_id, merged_edges
 
     for correction in corrections:
+        if isinstance(correction, MergeGroupCorrection):
+            continue
         if isinstance(correction, SplitMergeCorrection):
             context = f"correction.txt:{correction.line_no} SM"
             source_edge_ids = {
