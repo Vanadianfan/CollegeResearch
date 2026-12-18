@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from visualizers.palettes import export_palette_12
+from visualizers.palettes import export_palette_12, export_station_type_palette
 from visualizers.web_common import load_scale_bar_css, load_scale_bar_js
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -31,6 +31,9 @@ def render_html(data: dict[str, Any]) -> str:
     palette_json = json.dumps(
         export_palette_12(), ensure_ascii=False, separators=(",", ":")
     )
+    station_types_json = json.dumps(
+        export_station_type_palette(), ensure_ascii=False, separators=(",", ":")
+    )
     scripts_body = "\n\n".join(
         (
             load_scale_bar_js(),
@@ -42,6 +45,7 @@ def render_html(data: dict[str, Any]) -> str:
     )
     bundled_script = (
         f'(() => {{\n  "use strict";\n  const PALETTE_12 = {palette_json};\n'
+        f"  const STATION_TYPES = {station_types_json};\n"
         f"{scripts_body}\n}})();"
     )
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))

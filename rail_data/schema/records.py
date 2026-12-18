@@ -33,16 +33,16 @@ class StationGroupRecord:
     group_code: str
     display_name: str
     station_count: int
-    passengers: int | None
     region: str | None = None
     midpoint_lon: float | None = None
     midpoint_lat: float | None = None
+    station_type: int | None = None
+    passengers: int | None = None
     residents: float | None = None
     employees: float | None = None
     regional_betweenness_centrality: float | None = None
     regional_harmonic_centrality: float | None = None
     regional_efficiency_loss: float | None = None
-    regional_detour_time_s: float | None = None
     regional_detour_ratio: float | None = None
     regional_cutoff_loss_ratio: float | None = None
     regional_disconnect_ratio: float | None = None

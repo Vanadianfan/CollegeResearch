@@ -412,6 +412,36 @@ canvas.dragging { cursor: grabbing; }
   background: transparent;
   border: 1px dashed var(--muted);
 }
+.voronoi-cat-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+.voronoi-cat-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.voronoi-cat-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  transform: translateY(1px);
+  border: 1px solid rgba(0, 0, 0, 0.18);
+}
+.voronoi-cat-name {
+  font-weight: 600;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+.voronoi-cat-desc {
+  color: var(--muted);
+}
 .reset {
   border: 1px solid var(--border);
   border-radius: 7px;

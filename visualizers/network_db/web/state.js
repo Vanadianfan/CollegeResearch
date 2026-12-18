@@ -15,6 +15,7 @@
   const modeDetourWrap = document.getElementById("mode-detour-wrap");
   const modeDetourBtn = document.getElementById("mode-detour-btn");
   const modeDetourTag = document.getElementById("mode-detour-tag");
+  const modeTypeBtn = document.getElementById("mode-type-btn");
   const modeDropdownWraps = Array.from(modeSlider.querySelectorAll(".mode-dropdown-wrap"));
   const modeChoices = Array.from(modeSlider.querySelectorAll(".mode-choice"));
   const legendDefault = document.getElementById("legend-default");
@@ -51,6 +52,7 @@
   let populationMode = false;
   let centralityMode = false;
   let detourMode = false;
+  let typologyMode = false;
   let populationMetric = "residents";
   let centralityMetric = "betweenness";
   let detourMetric = "efficiency_loss";
@@ -59,11 +61,11 @@
   let midpointBlinkTimer = null;
 
   function isVoronoiMode() {
-    return passengersMode || populationMode || centralityMode || detourMode;
+    return passengersMode || populationMode || centralityMode || detourMode || typologyMode;
   }
 
   function isRegionalOnlyMode(mode = currentMode) {
-    return mode === "centrality" || mode === "detour";
+    return mode === "centrality" || mode === "detour" || mode === "typology";
   }
 
   let lockedStation1 = null;

@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import pytest
+from sqlalchemy import inspect
 
 from rail_data.build.builder import build_database_model
 from rail_data.build.corrections import build_group_merge_map, load_corrections
@@ -146,6 +147,9 @@ def test_topology_model_and_fail_closed_passengers(tmp_path: Path) -> None:
         with engine.begin() as con:
             create_schema(con)
             validate_database_schema(con)
+            sg_cols = [c["name"] for c in inspect(con).get_columns("station_group")]
+            assert sg_cols.index("station_type") == sg_cols.index("midpoint_lat") + 1
+            assert sg_cols.index("passengers") == sg_cols.index("station_type") + 1
             con.execute(
                 StationGroup.__table__.insert(),
                 [

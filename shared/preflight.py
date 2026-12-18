@@ -268,7 +268,6 @@ def check_detour_validate_inputs(
     """檢查驗證區域迂迴成本所需的拓撲與已算出的迂迴指標欄位。"""
     detour_cols = (
         "regional_efficiency_loss",
-        "regional_detour_time_s",
         "regional_detour_ratio",
         "regional_cutoff_loss_ratio",
         "regional_disconnect_ratio",

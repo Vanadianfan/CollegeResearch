@@ -53,7 +53,6 @@ EPS = 1e-9
 
 DETOUR_COLUMNS: tuple[str, ...] = (
     "regional_efficiency_loss",
-    "regional_detour_time_s",
     "regional_detour_ratio",
     "regional_cutoff_loss_ratio",
     "regional_disconnect_ratio",
@@ -65,7 +64,6 @@ class DetourMetrics:
     """單一車站組於所屬範圍內之迂迴成本與網路效率損失指標。"""
 
     efficiency_loss: float
-    detour_time_s: float
     detour_ratio: float
     cutoff_loss_ratio: float
     disconnect_ratio: float
@@ -269,7 +267,6 @@ def _process_source_chunk(source_indices: list[int]) -> dict[str, Any]:
     in_inv = [0.0] * num_groups
 
     eff_loss_sum = [0.0] * num_groups
-    detour_time_sum = [0.0] * num_groups
     detour_ratio_sum = [0.0] * num_groups
     detoured_cnt = [0] * num_groups
     cutoff_loss_cnt = [0] * num_groups
@@ -444,7 +441,6 @@ def _process_source_chunk(source_indices: list[int]) -> dict[str, Any]:
                     delta = d_new - d0
                     if delta > EPS:
                         detoured_cnt[gk] += 1
-                        detour_time_sum[gk] += delta
                         detour_ratio_sum[gk] += delta / d0
                         eff_loss_sum[gk] += (1.0 / d0) - (1.0 / d_new)
                 else:
@@ -481,7 +477,6 @@ def _process_source_chunk(source_indices: list[int]) -> dict[str, Any]:
         "out_inv": out_inv,
         "in_inv": in_inv,
         "eff_loss_sum": eff_loss_sum,
-        "detour_time_sum": detour_time_sum,
         "detour_ratio_sum": detour_ratio_sum,
         "detoured_cnt": detoured_cnt,
         "cutoff_loss_cnt": cutoff_loss_cnt,
@@ -500,7 +495,7 @@ def compute_detour_metrics(
     num_groups = topology.num_groups
     if num_groups <= 2:
         return {
-            gid: DetourMetrics(0.0, 0.0, 0.0, 0.0, 0.0)
+            gid: DetourMetrics(0.0, 0.0, 0.0, 0.0)
             for gid in topology.group_ids
         }
 
@@ -548,7 +543,6 @@ def compute_detour_metrics(
     in_inv = [0.0] * num_groups
 
     eff_loss_sum = [0.0] * num_groups
-    detour_time_sum = [0.0] * num_groups
     detour_ratio_sum = [0.0] * num_groups
     detoured_cnt = [0] * num_groups
     cutoff_loss_cnt = [0] * num_groups
@@ -563,7 +557,6 @@ def compute_detour_metrics(
         p_out_inv = part["out_inv"]
         p_in_inv = part["in_inv"]
         p_eff = part["eff_loss_sum"]
-        p_dt = part["detour_time_sum"]
         p_dr = part["detour_ratio_sum"]
         p_dc = part["detoured_cnt"]
         p_cl = part["cutoff_loss_cnt"]
@@ -574,7 +567,6 @@ def compute_detour_metrics(
             out_inv[k] += p_out_inv[k]
             in_inv[k] += p_in_inv[k]
             eff_loss_sum[k] += p_eff[k]
-            detour_time_sum[k] += p_dt[k]
             detour_ratio_sum[k] += p_dr[k]
             detoured_cnt[k] += p_dc[k]
             cutoff_loss_cnt[k] += p_cl[k]
@@ -622,13 +614,11 @@ def compute_detour_metrics(
         e0 = total_inv_d - out_inv[k] - in_inv[k]
         eff_loss = (eff_loss_sum[k] / e0) if e0 > 0.0 else 0.0
         d_cnt = detoured_cnt[k]
-        mean_dt = (detour_time_sum[k] / d_cnt) if d_cnt > 0 else 0.0
         mean_dr = (detour_ratio_sum[k] / d_cnt) if d_cnt > 0 else 0.0
         cl_ratio = (cutoff_loss_cnt[k] / p0_cnt) if p0_cnt > 0 else 0.0
         ds_ratio = (disconnect_cnt[k] / p0_cnt) if p0_cnt > 0 else 0.0
         results[gid] = DetourMetrics(
             efficiency_loss=round(eff_loss, 8),
-            detour_time_s=round(mean_dt, 4),
             detour_ratio=round(mean_dr, 6),
             cutoff_loss_ratio=round(cl_ratio, 8),
             disconnect_ratio=round(ds_ratio, 8),
@@ -648,7 +638,6 @@ def write_regional_detour_metrics(
         connection.execute(
             update(StationGroup).values(
                 regional_efficiency_loss=None,
-                regional_detour_time_s=None,
                 regional_detour_ratio=None,
                 regional_cutoff_loss_ratio=None,
                 regional_disconnect_ratio=None,
@@ -658,7 +647,6 @@ def write_regional_detour_metrics(
         {
             "b_id": gid,
             "regional_efficiency_loss": m.efficiency_loss,
-            "regional_detour_time_s": m.detour_time_s,
             "regional_detour_ratio": m.detour_ratio,
             "regional_cutoff_loss_ratio": m.cutoff_loss_ratio,
             "regional_disconnect_ratio": m.disconnect_ratio,
@@ -671,7 +659,6 @@ def write_regional_detour_metrics(
             .where(StationGroup.id == bindparam("b_id"))
             .values(
                 regional_efficiency_loss=bindparam("regional_efficiency_loss"),
-                regional_detour_time_s=bindparam("regional_detour_time_s"),
                 regional_detour_ratio=bindparam("regional_detour_ratio"),
                 regional_cutoff_loss_ratio=bindparam("regional_cutoff_loss_ratio"),
                 regional_disconnect_ratio=bindparam("regional_disconnect_ratio"),
@@ -745,7 +732,7 @@ def calculate_and_update_detour(
                     select(
                         StationGroup.display_name,
                         StationGroup.regional_efficiency_loss,
-                        StationGroup.regional_detour_time_s,
+                        StationGroup.regional_detour_ratio,
                         StationGroup.regional_disconnect_ratio,
                     )
                     .where(StationGroup.region == reg)
@@ -756,8 +743,8 @@ def calculate_and_update_detour(
                 print_dim(
                     f"  [{reg_tag}] 效率損失前 5 名車站組："
                     + " / ".join(
-                        f"{name}(ΔE={el:.4f}, 迂迴+{dt/60.0:.1f}分, 斷鏈{dr*100:.2f}%)"
-                        for name, el, dt, dr in top5
+                        f"{name}(ΔE={el:.4f}, 迂迴倍率+{dr_ratio*100:.1f}%, 斷鏈{ds*100:.2f}%)"
+                        for name, el, dr_ratio, ds in top5
                         if el is not None
                     )
                 )

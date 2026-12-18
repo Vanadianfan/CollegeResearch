@@ -74,14 +74,13 @@ def test_dynamic_spt_detour_matches_naive_exact_on_all_groups() -> None:
         f = fast[gid]
         n = naive[gid]
         assert math.isclose(f.efficiency_loss, n.efficiency_loss, abs_tol=1e-7)
-        assert math.isclose(f.detour_time_s, n.detour_time_s, abs_tol=1e-4)
         assert math.isclose(f.detour_ratio, n.detour_ratio, abs_tol=1e-6)
         assert math.isclose(f.cutoff_loss_ratio, n.cutoff_loss_ratio, abs_tol=1e-7)
         assert math.isclose(f.disconnect_ratio, n.disconnect_ratio, abs_tol=1e-7)
 
     # Removing G20 must block rapid edges 99/100 and force detour via G40 (320s vs 150s)
     assert fast[20].efficiency_loss > 0.0
-    assert fast[20].detour_time_s > 0.0
+    assert fast[20].detour_ratio > 0.0
     assert fast[20].disconnect_ratio == 0.0
 
     # Removing G60 severs dead-end G70 -> strictly positive topological disconnect ratio

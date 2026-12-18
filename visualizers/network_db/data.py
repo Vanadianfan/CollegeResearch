@@ -351,12 +351,12 @@ def load_visual_data(
             _group_col("region"),
             _group_col("midpoint_lon"),
             _group_col("midpoint_lat"),
+            _group_col("station_type"),
             _group_col("residents"),
             _group_col("employees"),
             _group_col("regional_betweenness_centrality"),
             _group_col("regional_harmonic_centrality"),
             _group_col("regional_efficiency_loss"),
-            _group_col("regional_detour_time_s"),
             _group_col("regional_detour_ratio"),
             _group_col("regional_cutoff_loss_ratio"),
             _group_col("regional_disconnect_ratio"),
@@ -391,20 +391,18 @@ def load_visual_data(
             "region": row[11],
             "group_midpoint_lon": None if row[12] is None else round(float(row[12]), 8),
             "group_midpoint_lat": None if row[13] is None else round(float(row[13]), 8),
-            "residents": None if row[14] is None else round(float(row[14]), 1),
-            "employees": None if row[15] is None else round(float(row[15]), 1),
+            "station_type": None if row[14] is None else int(row[14]),
+            "residents": None if row[15] is None else round(float(row[15]), 1),
+            "employees": None if row[16] is None else round(float(row[16]), 1),
             "group_regional_betweenness": None
-            if row[16] is None
-            else round(float(row[16]), 6),
-            "group_regional_harmonic": None
             if row[17] is None
             else round(float(row[17]), 6),
-            "group_regional_efficiency_loss": None
+            "group_regional_harmonic": None
             if row[18] is None
             else round(float(row[18]), 6),
-            "group_regional_detour_time_s": None
+            "group_regional_efficiency_loss": None
             if row[19] is None
-            else round(float(row[19]), 1),
+            else round(float(row[19]), 6),
             "group_regional_detour_ratio": None
             if row[20] is None
             else round(float(row[20]), 6),
@@ -630,12 +628,6 @@ def load_visual_data(
                     ),
                     integer_breaks=False,
                 ),
-                "detour_time": compute_nationwide_log_scale(
-                    _load_group_metric_values(
-                        "regional_detour_time_s", scope
-                    ),
-                    integer_breaks=False,
-                ),
                 "detour_ratio": compute_nationwide_log_scale(
                     _load_group_metric_values(
                         "regional_detour_ratio", scope
@@ -672,13 +664,13 @@ def load_visual_data(
             group_meta[gid] = {
                 "group": gid,
                 "region": station["region"],
+                "station_type": station["station_type"],
                 "passengers": station["passengers"],
                 "residents": station["residents"],
                 "employees": station["employees"],
                 "betweenness": station["group_regional_betweenness"],
                 "harmonic": station["group_regional_harmonic"],
                 "efficiency_loss": station["group_regional_efficiency_loss"],
-                "detour_time": station["group_regional_detour_time_s"],
                 "detour_ratio": station["group_regional_detour_ratio"],
                 "cutoff_loss": station["group_regional_cutoff_loss_ratio"],
                 "disconnect": station["group_regional_disconnect_ratio"],
@@ -705,13 +697,13 @@ def load_visual_data(
         {
             "group": gid,
             "region": group_meta[gid]["region"],
+            "station_type": group_meta[gid]["station_type"],
             "passengers": group_meta[gid]["passengers"],
             "residents": group_meta[gid]["residents"],
             "employees": group_meta[gid]["employees"],
             "betweenness": group_meta[gid]["betweenness"],
             "harmonic": group_meta[gid]["harmonic"],
             "efficiency_loss": group_meta[gid]["efficiency_loss"],
-            "detour_time": group_meta[gid]["detour_time"],
             "detour_ratio": group_meta[gid]["detour_ratio"],
             "cutoff_loss": group_meta[gid]["cutoff_loss"],
             "disconnect": group_meta[gid]["disconnect"],

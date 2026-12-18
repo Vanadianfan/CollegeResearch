@@ -60,23 +60,24 @@ class StationGroup(RailBase):
     group_code: Mapped[str] = mapped_column(TEXT, nullable=False, unique=True)
     display_name: Mapped[str] = mapped_column(TEXT, nullable=False)
     station_count: Mapped[int] = mapped_column(INTEGER, nullable=False)
-    passengers: Mapped[int | None] = mapped_column(INTEGER)
     region: Mapped[str | None] = mapped_column(TEXT)
     midpoint_lon: Mapped[float | None] = mapped_column(REAL)
     midpoint_lat: Mapped[float | None] = mapped_column(REAL)
+    station_type: Mapped[int | None] = mapped_column(INTEGER)
+    passengers: Mapped[int | None] = mapped_column(INTEGER)
     residents: Mapped[float | None] = mapped_column(REAL)
     employees: Mapped[float | None] = mapped_column(REAL)
     regional_betweenness_centrality: Mapped[float | None] = mapped_column(REAL)
     regional_harmonic_centrality: Mapped[float | None] = mapped_column(REAL)
     regional_efficiency_loss: Mapped[float | None] = mapped_column(REAL)
-    regional_detour_time_s: Mapped[float | None] = mapped_column(REAL)
     regional_detour_ratio: Mapped[float | None] = mapped_column(REAL)
     regional_cutoff_loss_ratio: Mapped[float | None] = mapped_column(REAL)
     regional_disconnect_ratio: Mapped[float | None] = mapped_column(REAL)
 
     __table_args__ = (
-        CheckConstraint(passengers.is_(None) | (passengers >= 0)),
         CheckConstraint(region.in_(("tokyo", "kinki"))),
+        CheckConstraint(station_type.is_(None) | (station_type >= 1)),
+        CheckConstraint(passengers.is_(None) | (passengers >= 0)),
         CheckConstraint(residents.is_(None) | (residents >= 0)),
         CheckConstraint(employees.is_(None) | (employees >= 0)),
         Index("idx_station_group_region", region),

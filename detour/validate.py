@@ -169,7 +169,6 @@ def _naive_evaluate_one_group(removed_gidx: int) -> tuple[int, DetourMetrics]:
     p0_cnt = 0
     e0 = 0.0
     eff_loss_sum = 0.0
-    detour_time_sum = 0.0
     detour_ratio_sum = 0.0
     detoured_cnt = 0
     cutoff_loss_cnt = 0
@@ -202,7 +201,6 @@ def _naive_evaluate_one_group(removed_gidx: int) -> tuple[int, DetourMetrics]:
                 delta = d_new - d0
                 if delta > EPS:
                     detoured_cnt += 1
-                    detour_time_sum += delta
                     detour_ratio_sum += delta / d0
                     eff_loss_sum += inv_d0 - (1.0 / d_new)
             else:
@@ -217,7 +215,6 @@ def _naive_evaluate_one_group(removed_gidx: int) -> tuple[int, DetourMetrics]:
                     disconnect_cnt += 1
 
     eff_loss = (eff_loss_sum / e0) if e0 > 0.0 else 0.0
-    mean_dt = (detour_time_sum / detoured_cnt) if detoured_cnt > 0 else 0.0
     mean_dr = (detour_ratio_sum / detoured_cnt) if detoured_cnt > 0 else 0.0
     cl_ratio = (cutoff_loss_cnt / p0_cnt) if p0_cnt > 0 else 0.0
     ds_ratio = (disconnect_cnt / p0_cnt) if p0_cnt > 0 else 0.0
@@ -226,7 +223,6 @@ def _naive_evaluate_one_group(removed_gidx: int) -> tuple[int, DetourMetrics]:
         rgraph.group_ids[removed_gidx],
         DetourMetrics(
             efficiency_loss=round(eff_loss, 8),
-            detour_time_s=round(mean_dt, 4),
             detour_ratio=round(mean_dr, 6),
             cutoff_loss_ratio=round(cl_ratio, 8),
             disconnect_ratio=round(ds_ratio, 8),
@@ -290,7 +286,6 @@ def validate_detour_metrics(
                         StationGroup.id,
                         StationGroup.display_name,
                         StationGroup.regional_efficiency_loss,
-                        StationGroup.regional_detour_time_s,
                         StationGroup.regional_detour_ratio,
                         StationGroup.regional_cutoff_loss_ratio,
                         StationGroup.regional_disconnect_ratio,
@@ -340,19 +335,15 @@ def validate_detour_metrics(
                     name = str(row[1])
                     stored = DetourMetrics(
                         efficiency_loss=float(row[2]),
-                        detour_time_s=float(row[3]),
-                        detour_ratio=float(row[4]),
-                        cutoff_loss_ratio=float(row[5]),
-                        disconnect_ratio=float(row[6]),
+                        detour_ratio=float(row[3]),
+                        cutoff_loss_ratio=float(row[4]),
+                        disconnect_ratio=float(row[5]),
                     )
                     expected = naive_by_gid[gid]
 
                     diffs = {
                         "efficiency_loss": abs(
                             stored.efficiency_loss - expected.efficiency_loss
-                        ),
-                        "detour_time_s": abs(
-                            stored.detour_time_s - expected.detour_time_s
                         ),
                         "detour_ratio": abs(
                             stored.detour_ratio - expected.detour_ratio
@@ -366,7 +357,6 @@ def validate_detour_metrics(
                     }
                     ok = (
                         diffs["efficiency_loss"] <= 1e-6
-                        and diffs["detour_time_s"] <= 1e-3
                         and diffs["detour_ratio"] <= 1e-5
                         and diffs["cutoff_loss_ratio"] <= 1e-6
                         and diffs["disconnect_ratio"] <= 1e-6
@@ -402,7 +392,7 @@ def validate_detour_metrics(
         summary = (
             f"[{reg_tag}] #{item['gid']:>4} {item['name']}｜"
             f"ΔE={st.efficiency_loss:.6f} (重算 {ex.efficiency_loss:.6f})｜"
-            f"迂迴={st.detour_time_s:.2f}s (重算 {ex.detour_time_s:.2f}s)｜"
+            f"迂迴倍率={st.detour_ratio:.4f} (重算 {ex.detour_ratio:.4f})｜"
             f"超時={st.cutoff_loss_ratio:.6f}｜斷鏈={st.disconnect_ratio:.6f}｜"
             f"最大差={max_ratio_diff:.2e}"
         )

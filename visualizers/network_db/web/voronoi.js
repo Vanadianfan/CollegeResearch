@@ -1,4 +1,24 @@
+  const STATION_TYPE_BY_ID = new Map(STATION_TYPES.map(item => [item.id, item]));
+
   const VORONOI_METRICS = {
+    typology: {
+      mode: "typology",
+      modeLabel: "駅類型",
+      hasDropdown: false,
+      categorical: true,
+      tag: "",
+      label: "駅グループ類型（PCA＋K-means 5分類）",
+      shortLabel: "駅類型",
+      unit: "",
+      cellField: "station_type",
+      stationField: "station_type",
+      distinctZero: false,
+      zeroLabel: "対象外",
+      nullLabel: "分類対象外・乗降欠測",
+      fillNull: true,
+      rgb: PALETTE_12.rgb,
+      hex: PALETTE_12.hex,
+    },
     passengers: {
       mode: "passengers",
       modeLabel: "乗降客数",
@@ -101,23 +121,6 @@
       rgb: PALETTE_12.rgb,
       hex: PALETTE_12.hex,
     },
-    detour_time: {
-      mode: "detour",
-      modeLabel: "迂回コスト",
-      hasDropdown: true,
-      tag: "増分",
-      label: "平均迂回増分（可達ODの追加時間）",
-      shortLabel: "平均迂回増分",
-      unit: "秒",
-      cellField: "detour_time",
-      stationField: "group_regional_detour_time_s",
-      distinctZero: true,
-      zeroLabel: "0（迂回ODなし）",
-      nullLabel: "圏外（対象外）",
-      fillNull: false,
-      rgb: PALETTE_12.rgb,
-      hex: PALETTE_12.hex,
-    },
     detour_ratio: {
       mode: "detour",
       modeLabel: "迂回コスト",
@@ -172,6 +175,7 @@
   };
 
   function activeVoronoiMetricKey() {
+    if (typologyMode) return "typology";
     if (passengersMode) return "passengers";
     if (centralityMode) return centralityMetric;
     if (detourMode) return detourMetric;
@@ -199,6 +203,17 @@
 
   function sampleVoronoiColor(value, metric, alpha) {
     const cfg = VORONOI_METRICS[metric];
+    if (cfg.categorical) {
+      if (value === null || value === undefined) {
+        return `rgba(148, 163, 184, ${(alpha * 0.42).toFixed(3)})`;
+      }
+      const spec = STATION_TYPE_BY_ID.get(Number(value));
+      if (!spec) {
+        return `rgba(148, 163, 184, ${(alpha * 0.42).toFixed(3)})`;
+      }
+      const [r, g, b] = spec.rgb;
+      return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+    }
     if (value === null || value === undefined) {
       return cfg.fillNull ? `rgba(148, 163, 184, ${(alpha * 0.42).toFixed(3)})` : null;
     }
@@ -248,12 +263,33 @@
     }
     const metric = activeVoronoiMetricKey();
     const cfg = VORONOI_METRICS[metric];
-    const sc = getVoronoiScale(metric);
     const radiusM = voronoiData.radius_m || 2000;
     const radiusKm = (radiusM / 1000).toFixed(radiusM % 1000 === 0 ? 0 : 1);
+    const scopeLabel = currentVoronoiScaleScopeLabel();
+
+    if (cfg.categorical) {
+      const rowsHtml = STATION_TYPES.map(spec => `
+        <div class="voronoi-cat-row">
+          <i class="voronoi-cat-swatch" style="background:${spec.hex}"></i>
+          <span class="voronoi-cat-name">${escapeHtml(spec.code)} ${escapeHtml(spec.name)}</span>
+          <span class="voronoi-cat-desc">${escapeHtml(spec.short)}</span>
+        </div>
+      `).join("");
+      legendDefault.style.display = "none";
+      legendVoronoi.classList.add("visible");
+      legendVoronoi.innerHTML = `
+        <div class="voronoi-legend-title">${escapeHtml(cfg.label)}</div>
+        <div class="voronoi-legend-sub">半径 ${radiusKm} km 截断ボロノイ・${scopeLabel} 四支柱等重み PCA3軸分類</div>
+        <div class="voronoi-cat-legend">${rowsHtml}</div>
+        <div class="voronoi-legend-foot"><span><i class="voronoi-nodata-swatch"></i>分類対象外・乗降欠測</span></div>
+      `;
+      hudHint.textContent = "ドラッグで移動、ホイール・ピンチで拡大縮小。駅グループまたはボロノイ領域にカーソルを合わせると類型と四支柱指標の詳細を表示します。";
+      return;
+    }
+
+    const sc = getVoronoiScale(metric);
     const cellsHtml = cfg.hex.map(c => `<span class="voronoi-legend-cell" style="background:${c}"></span>`).join("");
     const ticksHtml = (sc.ticks || []).map(t => `<span>${escapeHtml(t)}</span>`).join("");
-    const scopeLabel = currentVoronoiScaleScopeLabel();
     const scaleKindLabel = sc.kind === "linear" ? "線形スケール" : "対数スケール";
     const unitPart = cfg.unit ? `・${cfg.unit}` : "";
 

@@ -11,7 +11,7 @@ from population_data.build_economic import build_economic_database
 from population_data.economic_schema import connect_economic_database
 from population_data.schema import connect_database as connect_residents_database
 from visualizers.network_db import render_html as render_network_html
-from visualizers.palettes import export_palette_12
+from visualizers.palettes import export_palette_12, export_station_type_palette
 from visualizers.population import (
     html_document,
     validate_economic_database,
@@ -185,11 +185,13 @@ def test_network_visualizer_html_includes_population_mode_and_popover() -> None:
     assert 'data-mode="centrality"' in html
     assert 'data-mode="population"' in html
     assert 'data-mode="detour"' in html
+    assert 'data-mode="typology"' in html
     assert ">駅・接続</button>" in html
     assert ">路線</button>" in html
     assert ">乗降客数</button>" in html
     assert "構造中心性<span" in html
     assert "迂回コスト<span" in html
+    assert ">駅類型</button>" in html
     slider_html = html[html.index('id="mode-slider"') :]
     order_positions = [
         slider_html.index('data-mode="station"'),
@@ -198,10 +200,13 @@ def test_network_visualizer_html_includes_population_mode_and_popover() -> None:
         slider_html.index('data-mode="centrality"'),
         slider_html.index('data-mode="population"'),
         slider_html.index('data-mode="detour"'),
+        slider_html.index('data-mode="typology"'),
     ]
     assert order_positions == sorted(order_positions)
     assert 'id="mode-cent-btn"' in html
     assert 'id="mode-detour-btn"' in html
+    assert 'id="mode-type-btn"' in html
+    assert "const STATION_TYPES =" in html
     assert "駅・接続モード" not in html
     assert "路線モード" not in html
     assert 'id="pop-popover"' in html
@@ -213,7 +218,6 @@ def test_network_visualizer_html_includes_population_mode_and_popover() -> None:
         "betweenness",
         "harmonic",
         "efficiency_loss",
-        "detour_time",
         "detour_ratio",
         "cutoff_loss",
         "disconnect",
@@ -237,3 +241,7 @@ def test_network_visualizer_html_includes_population_mode_and_popover() -> None:
     assert len(palette["rgba"]) == 12
     assert palette["hex"][0] == "#132042"
     assert palette["hex"][-1] == "#ff4076"
+
+    type_palette = export_station_type_palette()
+    assert len(type_palette) == 5
+    assert [item["id"] for item in type_palette] == [1, 2, 3, 4, 5]

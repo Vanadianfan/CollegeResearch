@@ -4,4 +4,6 @@ pandas==3.0.3
 pyproj==3.7.2
 pytest==9.2.0
 ruff==0.17.6
+scikit-learn==1.10.0
+scipy==1.18.1
 SQLAlchemy==2.1.10

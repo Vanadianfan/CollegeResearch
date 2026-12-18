@@ -298,7 +298,6 @@
     ) {
       lines.push(
         `迂回効率損失 ΔE（${label}）：${Number(station.group_regional_efficiency_loss).toFixed(6)}`,
-        `平均迂回増分（${label}）：+${(Number(station.group_regional_detour_time_s || 0) / 60).toFixed(1)} 分（+${Math.round(Number(station.group_regional_detour_time_s || 0))} 秒）`,
       );
       if (
         station.group_regional_detour_ratio !== null
@@ -510,42 +509,59 @@
       )
         ? [`周辺従業者数（距離減衰）：${Math.round(station.employees).toLocaleString("ja-JP")} 人`]
         : [];
+      const stationTypeSpec = (
+        station.station_type !== null && station.station_type !== undefined
+      ) ? STATION_TYPE_BY_ID.get(Number(station.station_type)) : null;
+      const stationTypeLine = stationTypeSpec
+        ? [`駅類型：${stationTypeSpec.code} ${stationTypeSpec.name}（${stationTypeSpec.short}）`]
+        : [];
       const scaleLines = [];
       if (isVoronoiMode()) {
         const metricKey = activeVoronoiMetricKey();
         const cfg = VORONOI_METRICS[metricKey];
-        const sc = getVoronoiScale(metricKey);
-        const activeVal = station[cfg.stationField];
-        const tierIdx = getVoronoiTierIndex(activeVal, metricKey);
-        const scopeLabel = currentVoronoiScaleScopeLabel();
-        const kindLabel = sc.kind === "linear" ? "線形スケール" : "対数スケール";
-        if (activeVal === null || activeVal === undefined) {
-          scaleLines.push(
-            `表示指標（${scopeLabel}${kindLabel}）：${cfg.shortLabel} ${cfg.nullLabel}`
-          );
-        } else if (activeVal <= 0) {
-          scaleLines.push(
-            `表示指標（${scopeLabel}${kindLabel}）：${cfg.shortLabel} ${cfg.zeroLabel}`
-          );
+        if (cfg.categorical) {
+          if (stationTypeSpec) {
+            scaleLines.push(
+              `駅類型（${currentVoronoiScaleScopeLabel()}）：${stationTypeSpec.code} ${stationTypeSpec.name}（${stationTypeSpec.short}）`
+            );
+          } else {
+            scaleLines.push(`駅類型：${cfg.nullLabel}`);
+          }
         } else {
-          scaleLines.push(
-            `表示指標（${scopeLabel}${kindLabel}）：${cfg.shortLabel} 区分 ${tierIdx + 1}/12`
-          );
+          const sc = getVoronoiScale(metricKey);
+          const activeVal = station[cfg.stationField];
+          const tierIdx = getVoronoiTierIndex(activeVal, metricKey);
+          const scopeLabel = currentVoronoiScaleScopeLabel();
+          const kindLabel = sc.kind === "linear" ? "線形スケール" : "対数スケール";
+          if (activeVal === null || activeVal === undefined) {
+            scaleLines.push(
+              `表示指標（${scopeLabel}${kindLabel}）：${cfg.shortLabel} ${cfg.nullLabel}`
+            );
+          } else if (activeVal <= 0) {
+            scaleLines.push(
+              `表示指標（${scopeLabel}${kindLabel}）：${cfg.shortLabel} ${cfg.zeroLabel}`
+            );
+          } else {
+            scaleLines.push(
+              `表示指標（${scopeLabel}${kindLabel}）：${cfg.shortLabel} 区分 ${tierIdx + 1}/12`
+            );
+          }
         }
       }
       const midpointLine = formatGroupMidpointLine(station);
       if (isVoronoiMode()) {
-        const regionalFirst = centralityMode || detourMode;
+        const regionalFirst = centralityMode || detourMode || typologyMode;
         const regionalLines = legacy ? [] : formatGroupCentralityLines(station);
         const groupDetailLines = [
           `${station.group_name}（駅グループ #${station.group}）`,
           `グループコード：${station.group_code}`,
           ...scaleLines,
-          ...(passengersMode ? [`2024年1日あたり乗降客数：${passengers}`] : []),
+          ...(!typologyMode && !legacy ? stationTypeLine : []),
+          ...(passengersMode || typologyMode ? [`2024年1日あたり乗降客数：${passengers}`] : []),
           ...(regionalFirst ? regionalLines : []),
           ...residentsLine,
           ...employeesLine,
-          ...(passengersMode ? [] : [`2024年1日あたり乗降客数：${passengers}`]),
+          ...(passengersMode || typologyMode ? [] : [`2024年1日あたり乗降客数：${passengers}`]),
           ...(midpointLine ? [midpointLine] : []),
           ...(regionalFirst ? [] : regionalLines),
           `所属駅数（表示中）：${members.length}件`,
@@ -556,6 +572,7 @@
       const detailLines = [
         `${station.group_name}（グループ #${station.group}）`,
         `グループコード：${station.group_code}`,
+        ...(legacy ? [] : stationTypeLine),
         `2024年1日あたり乗降客数：${passengers}`,
         ...residentsLine,
         ...employeesLine,
@@ -768,7 +785,7 @@
     }
   });
 
-  const MODE_ORDER = ["station", "route", "passengers", "centrality", "population", "detour"];
+  const MODE_ORDER = ["station", "route", "passengers", "centrality", "population", "detour", "typology"];
 
   function isRegionalScope(region = currentRegion) {
     return region === "tokyo" || region === "kinki";
@@ -776,7 +793,7 @@
 
   function syncModeRegionAvailability() {
     const canUseRegional = isRegionalScope();
-    for (const btn of [modeCentBtn, modeDetourBtn]) {
+    for (const btn of [modeCentBtn, modeDetourBtn, modeTypeBtn]) {
       if (!btn) continue;
       btn.disabled = !canUseRegional;
       btn.setAttribute("aria-disabled", canUseRegional ? "false" : "true");
@@ -787,7 +804,7 @@
       return;
     }
     const regionalLock = isRegionalOnlyMode();
-    const lockLabel = centralityMode ? "構造中心性" : "迂回コスト";
+    const lockLabel = centralityMode ? "構造中心性" : (typologyMode ? "駅類型" : "迂回コスト");
     for (const tab of regionTabs) {
       const reg = tab.dataset.region;
       const lockedOut = regionalLock && !isRegionalScope(reg);
@@ -869,6 +886,7 @@
     populationMode = currentMode === "population";
     centralityMode = currentMode === "centrality";
     detourMode = currentMode === "detour";
+    typologyMode = currentMode === "typology";
     if (isVoronoiMode()) resetLockedMode();
     modeSlider.dataset.mode = currentMode;
     closeAllPopovers();
